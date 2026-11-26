@@ -1,20 +1,32 @@
-import React, { useRef, useState, useEffect, useMemo, forwardRef, useImperativeHandle } from 'react';
-import { StyleSheet, View, TouchableOpacity, Text, Alert, Linking, Modal, Animated, ActivityIndicator } from 'react-native';
-import { FontAwesome } from '@expo/vector-icons';
+import React, { useRef, useState, useEffect, useMemo, useCallback, forwardRef, useImperativeHandle } from 'react';
+import { StyleSheet, View, TouchableOpacity, Text, Alert, Animated, ActivityIndicator, useWindowDimensions, AppState, AppStateStatus, Vibration } from 'react-native';
+import { FontAwesome, Ionicons } from '@expo/vector-icons';
 import MapView, { Marker, Polygon, Callout, Polyline, PROVIDER_DEFAULT, Region } from 'react-native-maps';
 import * as Location from 'expo-location';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useShallow } from 'zustand/react/shallow';
 import { MapCoordinates } from '../types/ev';
 import { RangeCalculator } from '../utils/RangeCalculator';
-import { generateMockStations, ChargingStation, getDistanceKm, withinRadiusOf } from '../utils/StationGenerator';
-import { getAllRealStations, getGooglePlacesStations, getCorridorStations, mergeStationSources } from '../utils/StationService';
+import { generateMockStations, ChargingStation, getDistanceKm, haversineDistanceKm, withinRadiusOf } from '../utils/StationGenerator';
+import { getAllRealStations, getAppleMapsStations, getRealStations, getGooglePlacesStations, getCorridorStations, mergeStationSources } from '../utils/StationService';
+import { matchStationProvider } from '../constants/chargingProviders';
+import {
+  selectVisibleMapStations,
+  capStationsAroundCenter,
+  MAX_STORED_STATIONS,
+} from '../utils/MapViewportUtils';
 import { useEVStore } from '../store/useEVStore';
-import { fetchRealRoute, fetchIsochronePolygon } from '../utils/RouteService';
-import { getTheme, mapColors, radius, spacing } from '../theme/tokens';
+import {
+  fetchRealRoute,
+  fetchRealRouteWithWaypoints,
+  fetchRangeBoundaryPolygons,
+  getCachedRangeBoundaryPolygons,
+} from '../utils/RouteService';
+import { getTheme, mapColors, radius, spacing, elevation } from '../theme/tokens';
 import { useResolvedThemeMode } from '../theme/useResolvedThemeMode';
 import { TripPlannerService } from '../features/tripPlanner/TripPlannerService';
 import { SmartTripPlan } from '../features/tripPlanner/types';
-import { buildGoogleMapsDirectionsUrl } from '../utils/NavigationService';
+import { openDirections } from '../utils/NavigationService';
 
 /**
  * Decoupled interface props to easily swap mapping SDK providers (e.g., Google Maps, Mapbox, OSM) in the future.
@@ -35,9 +47,12 @@ export interface IMapProviderProps {
   onSelectDestination: (coords: MapCoordinates | null) => void;
   /** Fires whenever the smart multi-stop trip plan is (re)calculated for the current destination. */
   onTripPlanChange?: (state: { plan: SmartTripPlan | null; isCalculating: boolean }) => void;
-  /** id of the station currently being compared (see TripItinerary's "View on map to compare")
-   * — while set, the backup route's line and stop marker are drawn emphasized instead of muted. */
+  /** id of the station currently being compared — kept for backwards compatibility */
   comparingStationId?: string | null;
+  /** Which suggested plan is currently highlighted on the map (0 = Plan 1, 1 = Plan 2). */
+  activePlanIndex?: 0 | 1;
+  /** When true, hides the unchosen alternative route so only the confirmed plan stays on the map. */
+  isPlanConfirmed?: boolean;
   /** When true, continuously follows the device's live GPS position via `watchPositionAsync`
    * instead of only updating on an explicit recenter/drag/search action. */
   isLiveTracking?: boolean;
@@ -47,6 +62,12 @@ export interface IMapProviderProps {
   onLiveTrackingInterrupted?: () => void;
   /** Fires when station loading state changes (true = fetching, false = idle) */
   onLoadingStationsChange?: (loading: boolean) => void;
+  /** Emits the latest stations & road-accurate range polygons so CarPlay / Car Mode HUD stays in sync */
+  onMapDataSnapshot?: (snapshot: {
+    stations: ChargingStation[];
+    safePolygon: MapCoordinates[];
+    maxPolygon: MapCoordinates[];
+  }) => void;
 }
 
 export interface IMapRef {
@@ -66,102 +87,211 @@ const COUNTRY_MAX_RESULTS = 500;
 
 interface StationMarkerProps {
   station: ChargingStation;
-  isZoomedIn: boolean;
+  clusterCount: number;
+  isPreferred?: boolean;
+  hasPreferredInCluster?: boolean;
+  providerBadge?: string;
+  providerColor?: string;
+  zoomTier?: 'far' | 'mid' | 'close';
   onSelect: (station: ChargingStation) => void;
+  onPressCluster: (coords: MapCoordinates) => void;
 }
 
 /**
- * A single charging station pin — a compact dot when zoomed out, a full badge with a status dot
- * when zoomed in.
+ * Seamless, Apple-Maps-style branded EV charging pin or spatial cluster badge.
  *
- * Perf-critical: with up to ~500 stations rendered at once, this is memoized and every prop is
- * kept referentially stable (station comes from a stable array, isZoomedIn is a primitive,
- * onSelect is the same function across renders) so re-renders of the parent map — e.g. from a
- * range slider being dragged — don't touch any of these.
- *
- * `tracksViewChanges` is the other half of that perf story, but it's a two-edged sword: leaving
- * it `true` forever means react-native-maps re-snapshots every custom marker view to a native
- * bitmap on every render pass (the classic cause of map lag past a handful of markers) — but
- * setting it `false` from the very first render risks the opposite bug, where the native
- * snapshot gets taken before the custom child view has actually finished laying out, leaving a
- * permanently blank/invisible marker. So it starts `true`, then flips to `false` shortly after
- * mount (and again after anything that changes what the marker actually looks like) — enough
- * time for at least one real snapshot to land before tracking stops.
+ * Uses pure native Views + crisp brand monogram badges (`PluZ`, `PEA`, `EleX`, `RÊV`, `EVL`, `MG`)
+ * with zero external image fetches, zero Callout hierarchies, and single-shot `tracksViewChanges`
+ * bitmap caching so 60–85 pins render effortlessly at 60–120 FPS.
  */
-const StationMarker = React.memo<StationMarkerProps>(({ station, isZoomedIn, onSelect }) => {
+const StationMarker = React.memo<StationMarkerProps>(
+  ({
+    station,
+    clusterCount,
+    isPreferred = false,
+    hasPreferredInCluster = false,
+    providerBadge,
+    providerColor,
+    zoomTier = 'far',
+    onSelect,
+    onPressCluster,
+  }) => {
+    const [tracksViewChanges, setTracksViewChanges] = useState(true);
+    const isCluster = clusterCount > 1;
+    const showGold = isCluster ? hasPreferredInCluster : isPreferred;
+
+    useEffect(() => {
+      setTracksViewChanges(true);
+      const timeout = setTimeout(() => setTracksViewChanges(false), 220);
+      return () => clearTimeout(timeout);
+    }, [
+      clusterCount,
+      showGold,
+      providerBadge,
+      providerColor,
+      station.type,
+      station.status,
+      station.powerKW,
+      station.slots,
+      zoomTier,
+    ]);
+
+    const handlePress = useCallback(() => {
+      if (isCluster) {
+        onPressCluster({ latitude: station.latitude, longitude: station.longitude });
+      } else {
+        onSelect(station);
+      }
+    }, [isCluster, onPressCluster, onSelect, station]);
+
+    const statusDotColor =
+      station.status === 'AVAILABLE'
+        ? '#30D158'
+        : station.status === 'OCCUPIED'
+        ? '#FF9F0A'
+        : '#8E8E93';
+
+    const availabilityLabel =
+      station.status === 'AVAILABLE'
+        ? station.slots && station.slots > 0
+          ? `${station.slots} Free`
+          : 'Free'
+        : station.status === 'OCCUPIED'
+        ? 'Busy'
+        : 'Maint';
+
+    const powerLabel = `${Math.round(station.powerKW)}kW`;
+
+    return (
+      <Marker
+        coordinate={{ latitude: station.latitude, longitude: station.longitude }}
+        onPress={handlePress}
+        tracksViewChanges={tracksViewChanges}
+        zIndex={showGold ? 15 : isCluster ? 10 : 5}
+      >
+        {isCluster ? (
+          <View
+            style={[
+              styles.stationClusterMarker,
+              showGold && styles.clusterPreferredBorder,
+            ]}
+          >
+            <View
+              style={[
+                styles.clusterBrandDot,
+                {
+                  backgroundColor: showGold
+                    ? '#FACC15'
+                    : providerColor || (station.type === 'DC' ? mapColors.chargerDC : mapColors.chargerAC),
+                },
+              ]}
+            />
+            <Text style={styles.clusterCountText}>{clusterCount}</Text>
+          </View>
+        ) : providerBadge && providerColor ? (
+          <View
+            style={[
+              styles.brandPinPill,
+              { backgroundColor: providerColor },
+              showGold && styles.brandPinPreferred,
+            ]}
+          >
+            {showGold && (
+              <FontAwesome name="star" size={7.5} color="#FDE047" style={{ marginRight: 2 }} />
+            )}
+            <View style={styles.brandLogoBadge}>
+              <Text style={[styles.brandLogoBadgeText, { color: providerColor }]} numberOfLines={1}>
+                {providerBadge}
+              </Text>
+            </View>
+            {zoomTier !== 'far' && (
+              <Text style={styles.brandPinMetaText} numberOfLines={1}>
+                {powerLabel}
+              </Text>
+            )}
+            {zoomTier === 'close' && (
+              <View style={styles.brandPinAvailPill}>
+                <View style={[styles.brandStatusPip, { backgroundColor: statusDotColor, marginLeft: 0 }]} />
+                <Text style={styles.brandPinAvailText} numberOfLines={1}>
+                  {availabilityLabel}
+                </Text>
+              </View>
+            )}
+            {zoomTier !== 'close' && (
+              <View style={[styles.brandStatusPip, { backgroundColor: statusDotColor }]} />
+            )}
+          </View>
+        ) : (
+          <View
+            style={[
+              styles.genericPinCircle,
+              station.type === 'DC' ? styles.genericPinDC : styles.genericPinAC,
+              showGold && styles.brandPinPreferred,
+            ]}
+          >
+            <FontAwesome
+              name={station.type === 'DC' ? 'bolt' : 'plug'}
+              size={9.5}
+              color="#FFFFFF"
+            />
+            {zoomTier !== 'far' && (
+              <Text style={[styles.brandPinMetaText, { marginLeft: 3 }]} numberOfLines={1}>
+                {powerLabel}
+              </Text>
+            )}
+            {zoomTier === 'close' ? (
+              <View style={[styles.brandPinAvailPill, { marginLeft: 4 }]}>
+                <View style={[styles.brandStatusPip, { backgroundColor: statusDotColor, marginLeft: 0 }]} />
+                <Text style={styles.brandPinAvailText} numberOfLines={1}>
+                  {availabilityLabel}
+                </Text>
+              </View>
+            ) : (
+              <View style={[styles.brandStatusPip, { backgroundColor: statusDotColor }]} />
+            )}
+          </View>
+        )}
+      </Marker>
+    );
+  }
+);
+StationMarker.displayName = 'StationMarker';
+
+/**
+ * Settling marker wrapper for custom trip pins (stop badges, backup badges, destination flag)
+ * so react-native-maps stops re-snapshotting them on every frame once mounted.
+ */
+const StaticPinMarker: React.FC<{
+  coordinate: MapCoordinates;
+  anchor?: { x: number; y: number };
+  zIndex?: number;
+  title?: string;
+  description?: string;
+  visualKey: string;
+  children: React.ReactNode;
+}> = React.memo(({ coordinate, anchor, zIndex, title, description, visualKey, children }) => {
   const [tracksViewChanges, setTracksViewChanges] = useState(true);
 
   useEffect(() => {
     setTracksViewChanges(true);
-    const timeout = setTimeout(() => setTracksViewChanges(false), 300);
+    const timeout = setTimeout(() => setTracksViewChanges(false), 220);
     return () => clearTimeout(timeout);
-  }, [isZoomedIn, station.type, station.status]);
+  }, [visualKey]);
 
   return (
-  <Marker
-    coordinate={{ latitude: station.latitude, longitude: station.longitude }}
-    onPress={() => onSelect(station)}
-    tracksViewChanges={tracksViewChanges}
-  >
-    {isZoomedIn ? (
-      <View style={[styles.stationMarker, station.type === 'DC' ? styles.markerDC : styles.markerAC]}>
-        <FontAwesome
-          name={station.type === 'DC' ? 'bolt' : 'plug'}
-          size={12}
-          color={station.type === 'DC' ? mapColors.chargerDC : mapColors.chargerAC}
-        />
-        <View
-          style={[
-            styles.statusDot,
-            station.status === 'AVAILABLE' && styles.statusAvailable,
-            station.status === 'OCCUPIED' && styles.statusOccupied,
-            station.status === 'MAINTENANCE' && styles.statusMaintenance,
-          ]}
-        />
-      </View>
-    ) : (
-      <View style={[styles.stationDotMarker, station.type === 'DC' ? styles.markerDC : styles.markerAC]}>
-        <FontAwesome
-          name={station.type === 'DC' ? 'bolt' : 'plug'}
-          size={8}
-          color={station.type === 'DC' ? mapColors.chargerDC : mapColors.chargerAC}
-        />
-        <Text style={styles.dotSlotsText}>{station.slots}</Text>
-      </View>
-    )}
-
-    <Callout tooltip>
-      <View style={styles.calloutContainer}>
-        <Text style={styles.calloutTitle}>{station.name}</Text>
-        <View style={styles.calloutBadgeRow}>
-          <View style={[styles.calloutBadge, station.type === 'DC' ? styles.badgeDC : styles.badgeAC]}>
-            <Text style={styles.calloutBadgeText}>
-              {station.type === 'DC' ? '⚡ DC Fast' : '🔌 AC Charge'}
-            </Text>
-          </View>
-          <View
-            style={[
-              styles.calloutBadge,
-              station.status === 'AVAILABLE' && styles.badgeAvailable,
-              station.status === 'OCCUPIED' && styles.badgeOccupied,
-              station.status === 'MAINTENANCE' && styles.badgeMaintenance,
-            ]}
-          >
-            <Text style={styles.calloutBadgeText}>{station.status}</Text>
-          </View>
-        </View>
-        <Text style={styles.calloutDetails}>Capacity: {station.powerKW} kW</Text>
-        {station.slots && <Text style={styles.calloutDetails}>Slots: {station.slots}</Text>}
-        <Text style={styles.calloutDetails}>Distance: {station.distanceKm.toFixed(1)} km away</Text>
-        {station.operator && <Text style={styles.calloutSubDetails}>Network: {station.operator}</Text>}
-        {station.address && <Text style={styles.calloutSubDetails}>Address: {station.address}</Text>}
-        {station.phone && <Text style={styles.calloutSubDetails}>Tel: {station.phone}</Text>}
-      </View>
-    </Callout>
-  </Marker>
+    <Marker
+      coordinate={coordinate}
+      anchor={anchor}
+      zIndex={zIndex}
+      title={title}
+      description={description}
+      tracksViewChanges={tracksViewChanges}
+    >
+      {children}
+    </Marker>
   );
 });
-StationMarker.displayName = 'StationMarker';
+StaticPinMarker.displayName = 'StaticPinMarker';
 
 interface CurrentLocationMarkerProps {
   coordinate: MapCoordinates;
@@ -172,29 +302,36 @@ interface CurrentLocationMarkerProps {
    * chrome rather than a map overlay. */
   backgroundColor: string;
   borderColor: string;
+  carColor: string;
 }
 
 /**
- * The user/EV's current (or manually-picked) location pin — a car emoji in a themed badge
- * instead of the platform's default red pin, so it reads clearly as "this is your car," not
- * just another generic map marker.
+ * The user/EV's current (or manually-picked) location pin — a custom-crafted EV silhouette
+ * painted in the user's chosen `vehicleColor` inside a themed halo badge, so it reads clearly
+ * as "this is your car" without relying on system emoji.
  *
  * Same `tracksViewChanges` mount-then-settle pattern as `StationMarker` (see its comment) —
  * needed here too since this is also a custom child view, not react-native-maps' built-in pin.
  */
 const CurrentLocationMarker = React.memo<CurrentLocationMarkerProps>(
-  ({ coordinate, draggable, onDragEnd, backgroundColor, borderColor }) => {
+  ({ coordinate, draggable, onDragEnd, backgroundColor, borderColor, carColor }) => {
     const [tracksViewChanges, setTracksViewChanges] = useState(true);
+    const upperCar = carColor.toUpperCase();
+    const isLightCar = upperCar === '#F8FAFC';
+    const isDarkCar = upperCar === '#1E293B';
+    // Solid high-contrast puck fill in the user's car color (or Cobalt/Slate accent when white)
+    // paired with a crisp white border, white car icon, and glowing outer beacon ring so
+    // Your EV is always unmistakably visible above dense station pins.
+    const puckFillColor = isLightCar ? '#0042CC' : carColor;
+    const beaconRingColor = isDarkCar || isLightCar ? '#3B7BFF' : carColor;
 
-    // Re-arm on every color change (e.g. toggling light/dark theme), not just on mount — otherwise
-    // react-native-maps never re-snapshots the native marker bitmap after the initial render, so
-    // the circle silently keeps its old background/border color until something else forces a
-    // fresh snapshot (e.g. dragging the pin).
+    // Re-arm on every color change (theme or user-selected vehicleColor), not just on mount —
+    // otherwise react-native-maps never re-snapshots the native marker bitmap after initial render.
     useEffect(() => {
       setTracksViewChanges(true);
       const timeout = setTimeout(() => setTracksViewChanges(false), 300);
       return () => clearTimeout(timeout);
-    }, [backgroundColor, borderColor]);
+    }, [backgroundColor, borderColor, carColor]);
 
     return (
       <Marker
@@ -204,10 +341,29 @@ const CurrentLocationMarker = React.memo<CurrentLocationMarkerProps>(
         title="Your EV Location"
         description="Drag pin to recalculate range from a new location"
         anchor={{ x: 0.5, y: 0.5 }}
+        zIndex={999}
         tracksViewChanges={tracksViewChanges}
       >
-        <View style={[styles.currentLocationMarker, { backgroundColor, borderColor }]}>
-          <Text style={styles.currentLocationEmoji}>🚗</Text>
+        <View
+          style={[
+            styles.currentLocationHalo,
+            {
+              backgroundColor: `${beaconRingColor}30`,
+              borderColor: `${beaconRingColor}88`,
+            },
+          ]}
+        >
+          <View
+            style={[
+              styles.currentLocationMarker,
+              {
+                backgroundColor: puckFillColor,
+                borderColor: '#FFFFFF',
+              },
+            ]}
+          >
+            <Ionicons name="car-sport" size={20} color="#FFFFFF" />
+          </View>
         </View>
       </Marker>
     );
@@ -226,25 +382,47 @@ export const EVMapAdapter = forwardRef<IMapRef, IMapProviderProps>(({
   onSelectDestination,
   onTripPlanChange,
   comparingStationId,
+  activePlanIndex = 0,
+  isPlanConfirmed = false,
   isLiveTracking,
   onLiveTrackingInterrupted,
   onLoadingStationsChange,
+  onMapDataSnapshot,
 }, ref) => {
   const mapRef = useRef<MapView>(null);
+  const { width: viewportWidth, height: viewportHeight } = useWindowDimensions();
+  const insets = useSafeAreaInsets();
+  const isCompactLandscape = viewportWidth > viewportHeight && Math.min(viewportWidth, viewportHeight) < 600;
   // `useShallow` keeps this subscribed to only these 6 fields — a bare `useEVStore()` would
   // re-render this whole map (MapView + all markers/polygons) on *any* store change, including
   // unrelated ones like a recent-search being saved elsewhere.
-  const { activeVehicle, currentSoC, targetReserveSoC, preferredMaxChargeSoC, isAirConActive, drivingMode } =
-    useEVStore(
-      useShallow((state) => ({
-        activeVehicle: state.activeVehicle,
-        currentSoC: state.currentSoC,
-        targetReserveSoC: state.targetReserveSoC,
-        preferredMaxChargeSoC: state.preferredMaxChargeSoC,
-        isAirConActive: state.isAirConActive,
-        drivingMode: state.drivingMode,
-      }))
-    );
+  const {
+    activeVehicle,
+    currentSoC,
+    targetReserveSoC,
+    preferredMaxChargeSoC,
+    isAirConActive,
+    drivingMode,
+    preferredProviders,
+    strictPreferredProviders,
+    chargerTypeFilter,
+    vehicleColor,
+    setRangeBoundarySource,
+  } = useEVStore(
+    useShallow((state) => ({
+      activeVehicle: state.activeVehicle,
+      currentSoC: state.currentSoC,
+      targetReserveSoC: state.targetReserveSoC,
+      preferredMaxChargeSoC: state.preferredMaxChargeSoC,
+      isAirConActive: state.isAirConActive,
+      drivingMode: state.drivingMode,
+      preferredProviders: state.preferredProviders,
+      strictPreferredProviders: state.strictPreferredProviders,
+      chargerTypeFilter: state.chargerTypeFilter,
+      vehicleColor: state.vehicleColor,
+      setRangeBoundarySource: state.setRangeBoundarySource,
+    }))
+  );
   const themeMode = useResolvedThemeMode();
 
   useImperativeHandle(ref, () => ({
@@ -259,7 +437,17 @@ export const EVMapAdapter = forwardRef<IMapRef, IMapProviderProps>(({
     },
   }));
 
-  // Track the visible map region — drives both the zoomed-in/out marker style and clustering grid size
+  // Pause GPS polling, station fetches, and snapshot sync whenever the app leaves foreground
+  // so zero background JS/location churn accumulates while minimized or locked.
+  const [isAppActive, setIsAppActive] = useState<boolean>(AppState.currentState === 'active');
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (nextState: AppStateStatus) => {
+      setIsAppActive(nextState === 'active');
+    });
+    return () => sub.remove();
+  }, []);
+
+  // Track the visible map region — drives viewport culling & spatial clustering grid size
   const [region, setRegion] = useState<Region>({
     latitude: center.latitude,
     longitude: center.longitude,
@@ -267,21 +455,29 @@ export const EVMapAdapter = forwardRef<IMapRef, IMapProviderProps>(({
     longitudeDelta: 0.2,
   });
 
-  // Sync map region with center coordinate when center changes (like on initial GPS lock)
+  // Only resync region center when the EV jumps significantly (>2 km, e.g. initial GPS lock or
+  // choosing a new start city) — never overwrite zoom deltas on minor GPS jitter.
+  const lastSyncedCenterRef = useRef<MapCoordinates>(center);
   useEffect(() => {
-    setRegion({
-      latitude: center.latitude,
-      longitude: center.longitude,
-      latitudeDelta: 0.2,
-      longitudeDelta: 0.2,
-    });
+    const movedKm = haversineDistanceKm(lastSyncedCenterRef.current, center);
+    if (movedKm > 2) {
+      lastSyncedCenterRef.current = center;
+      setRegion((prev) => ({
+        ...prev,
+        latitude: center.latitude,
+        longitude: center.longitude,
+      }));
+    }
   }, [center.latitude, center.longitude]);
+
+  const destinationRef = useRef(destination);
+  destinationRef.current = destination;
+  const maxRadiusKmRef = useRef(maxRadiusKm);
+  maxRadiusKmRef.current = maxRadiusKm;
 
   // One-time GPS correction on mount: `center` starts out at whatever the store's userLocation
   // default is (a fixed fallback coordinate, not the device's actual location, and not persisted
-  // across sessions) — without this, the app opens centered there every time until the user
-  // manually taps the location button. Silently does nothing if permission isn't granted or the
-  // fetch fails; the fallback simply stays in place, same as before this existed.
+  // across sessions).
   useEffect(() => {
     let cancelled = false;
     (async () => {
@@ -303,12 +499,11 @@ export const EVMapAdapter = forwardRef<IMapRef, IMapProviderProps>(({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Live GPS tracking: while enabled, continuously follows the device's real-world position
-  // instead of only updating on an explicit recenter/drag/search action. Started/stopped purely
-  // by the `isLiveTracking` prop so the parent screen owns the on/off state (and can turn it off
-  // itself once the user manually overrides the pin — see onLiveTrackingInterrupted).
+  // Live GPS tracking: runs ONLY while foregrounded (`isAppActive`) and uses a 50 m / 10 s
+  // deadband so indoor GPS jitter never triggers camera-fighting loops or repeated route re-fetches.
+  const lastLiveCoordsRef = useRef<MapCoordinates | null>(null);
   useEffect(() => {
-    if (!isLiveTracking) return;
+    if (!isLiveTracking || !isAppActive) return;
 
     let subscription: Location.LocationSubscription | null = null;
     let cancelled = false;
@@ -319,11 +514,22 @@ export const EVMapAdapter = forwardRef<IMapRef, IMapProviderProps>(({
         if (cancelled || status !== 'granted') return;
 
         subscription = await Location.watchPositionAsync(
-          { accuracy: Location.Accuracy.Balanced, timeInterval: 4000, distanceInterval: 15 },
+          { accuracy: Location.Accuracy.Balanced, timeInterval: 10000, distanceInterval: 50 },
           (location) => {
             const coords = { latitude: location.coords.latitude, longitude: location.coords.longitude };
+            const prev = lastLiveCoordsRef.current;
+            if (prev && haversineDistanceKm(prev, coords) < 0.05) {
+              return;
+            }
+            lastLiveCoordsRef.current = coords;
             if (onCenterChange) onCenterChange(coords);
-            mapRef.current?.animateToRegion({ ...coords, latitudeDelta: 0.15, longitudeDelta: 0.15 }, 800);
+            // Don't hijack camera while the user is inspecting a planned trip route
+            if (!destinationRef.current) {
+              mapRef.current?.animateToRegion(
+                { ...coords, latitudeDelta: 0.15, longitudeDelta: 0.15 },
+                600
+              );
+            }
           }
         );
       } catch (error) {
@@ -336,11 +542,10 @@ export const EVMapAdapter = forwardRef<IMapRef, IMapProviderProps>(({
       cancelled = true;
       subscription?.remove();
     };
-  }, [isLiveTracking]);
+  }, [isLiveTracking, isAppActive, onCenterChange]);
 
-  // Broad, country-wide station list (fetched once, independent of the visible radius) that the
-  // trip planner searches locally at every simulated hop — so a sparse result near one waypoint
-  // doesn't wrongly strand a route that has plenty of chargers further along, just outside it.
+  // Bounded country-wide station list (hard-capped at MAX_STORED_STATIONS = 600) that feeds
+  // both the trip planner and viewport-culled map pins.
   const [countryStations, setCountryStations] = useState<ChargingStation[]>([]);
   const [countryStationsLoaded, setCountryStationsLoaded] = useState(false);
 
@@ -351,21 +556,32 @@ export const EVMapAdapter = forwardRef<IMapRef, IMapProviderProps>(({
   // The full smart multi-stop trip plan (drive legs + charging stops) for the active destination
   const [tripPlan, setTripPlan] = useState<SmartTripPlan | null>(null);
 
-  // Fetch the broad, country-wide station list once per general area (not per hop), merged from
-  // Open Charge Map + OpenStreetMap/Overpass for wider real-world coverage than either alone.
-  // Falls back to mock stations if both real sources are unavailable — spread within the
-  // vehicle's actual range (not the artificial country-wide search radius) so they land
-  // somewhere visible near the user instead of off-screen hundreds of km away.
+  const pinnedStationIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (selectedStation) ids.add(selectedStation.id);
+    if (tripPlan) {
+      for (const s of tripPlan.stops) ids.add(s.station.id);
+      if (tripPlan.alternative) {
+        for (const s of tripPlan.alternative.stops) ids.add(s.station.id);
+      }
+    }
+    return ids;
+  }, [selectedStation, tripPlan]);
+
+  const pinnedStationIdsRef = useRef(pinnedStationIds);
+  pinnedStationIdsRef.current = pinnedStationIds;
+
   const lastQueryCenterRef = useRef<MapCoordinates | null>(null);
 
-  // Fetch the broad station list around the panned map region center, debounced and filtered by distance threshold
+  // Fetch stations around the panned map region center (25 km movement threshold + 600 ms debounce).
+  // Deliberately independent of `maxRadiusKm` so dragging the battery SoC slider never triggers
+  // network fetches!
   useEffect(() => {
+    if (!isAppActive) return;
     let cancelled = false;
-    
-    // Only fetch if the map center has moved by at least 25km from the last query center
-    // to avoid redundant API calls for small pans
+
     const lastQueryCenter = lastQueryCenterRef.current;
-    const distanceMoved = lastQueryCenter 
+    const distanceMoved = lastQueryCenter
       ? getDistanceKm(lastQueryCenter, { latitude: region.latitude, longitude: region.longitude })
       : Infinity;
 
@@ -375,30 +591,44 @@ export const EVMapAdapter = forwardRef<IMapRef, IMapProviderProps>(({
 
     const timer = setTimeout(async () => {
       setCountryStationsLoaded(false);
-      lastQueryCenterRef.current = { latitude: region.latitude, longitude: region.longitude };
-      
-      const mockFallbackRadiusKm = Math.max(maxRadiusKm, 20);
       const queryCenter = { latitude: region.latitude, longitude: region.longitude };
+      lastQueryCenterRef.current = queryCenter;
+
+      const mockFallbackRadiusKm = Math.max(maxRadiusKmRef.current, 20);
       const mockFallback = generateMockStations(queryCenter, mockFallbackRadiusKm);
 
       try {
         const fetched = await getAllRealStations(queryCenter, COUNTRY_SEARCH_RADIUS_KM, mockFallback, COUNTRY_MAX_RESULTS);
         if (cancelled) return;
-        setCountryStations((prev) => mergeStationSources(prev, fetched, COUNTRY_MAX_RESULTS));
+        setCountryStations((prev) =>
+          capStationsAroundCenter(
+            mergeStationSources(prev, fetched, MAX_STORED_STATIONS),
+            queryCenter,
+            MAX_STORED_STATIONS,
+            pinnedStationIdsRef.current
+          )
+        );
       } catch (error) {
         console.warn('[EVMapAdapter] Station fetch failed unexpectedly:', error);
         if (cancelled) return;
-        setCountryStations((prev) => mergeStationSources(prev, mockFallback, COUNTRY_MAX_RESULTS));
+        setCountryStations((prev) =>
+          capStationsAroundCenter(
+            mergeStationSources(prev, mockFallback, MAX_STORED_STATIONS),
+            queryCenter,
+            MAX_STORED_STATIONS,
+            pinnedStationIdsRef.current
+          )
+        );
       } finally {
         if (!cancelled) setCountryStationsLoaded(true);
       }
-    }, 600); // 600ms debounce
+    }, 600);
 
     return () => {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [region.latitude, region.longitude, maxRadiusKm]);
+  }, [region.latitude, region.longitude, isAppActive]);
 
   const queriedRegions = useRef<MapCoordinates[]>([]);
   const lastDestination = useRef<string | null>(null);
@@ -408,26 +638,29 @@ export const EVMapAdapter = forwardRef<IMapRef, IMapProviderProps>(({
     countryStationsRef.current = countryStations;
   }, [countryStations]);
 
+  // Quantize origin to ~300 m grid so tiny GPS drift never spawns redundant Directions + corridor fetches
+  const quantizedOriginLat = Math.round(center.latitude * 333) / 333;
+  const quantizedOriginLng = Math.round(center.longitude * 333) / 333;
+
   useEffect(() => {
+    if (!isAppActive && destination) return;
     let cancelled = false;
 
-    const planTrip = async () => {
-      if (!destination) {
-        setTripPlan(null);
-        if (onTripPlanChange) onTripPlanChange({ plan: null, isCalculating: false });
-        return;
-      }
-      // Wait for the country-wide list so the planner isn't judging reachability off an
-      // incomplete/empty station set.
-      if (!countryStationsLoaded) {
-        if (onTripPlanChange) onTripPlanChange({ plan: null, isCalculating: true });
-        return;
-      }
-
+    if (!destination) {
+      setTripPlan(null);
+      if (onTripPlanChange) onTripPlanChange({ plan: null, isCalculating: false });
+      return;
+    }
+    if (!countryStationsLoaded) {
       if (onTripPlanChange) onTripPlanChange({ plan: null, isCalculating: true });
+      return;
+    }
 
+    if (onTripPlanChange) onTripPlanChange({ plan: null, isCalculating: true });
+
+    const planTrip = async () => {
       // Reset queried regions ONLY if the destination has actually changed
-      const destKey = destination ? `${destination.latitude}_${destination.longitude}` : null;
+      const destKey = `${destination.latitude}_${destination.longitude}`;
       if (lastDestination.current !== destKey) {
         queriedRegions.current = [];
         lastDestination.current = destKey;
@@ -435,34 +668,46 @@ export const EVMapAdapter = forwardRef<IMapRef, IMapProviderProps>(({
       const newGoogleStations: ChargingStation[] = [];
       let sessionStations = [...countryStationsRef.current];
 
-      // Fetch the actual driving route up front (with one retry, same as the fallback the
-      // planner itself would otherwise apply) so it can be corridor-sampled for stations *before*
-      // planning starts, and reused below instead of being fetched a second time.
       const routeResult =
         (await fetchRealRoute(center, destination)) ?? (await fetchRealRoute(center, destination));
+      if (cancelled) return;
+
       const plannedRoute = routeResult ?? {
         coordinates: [center, destination],
         distanceKm: getDistanceKm(center, destination),
       };
 
-      // Fan station queries out along the whole route corridor — not just around the vehicle's
-      // current position — so a long trip has real coverage near the destination too, not only
-      // near the start (see `getCorridorStations`).
       if (!cancelled) {
         try {
-          const corridorStations = await getCorridorStations(plannedRoute.coordinates);
-          if (corridorStations.length > 0) {
+          const corridorStations = await getCorridorStations(
+            plannedRoute.coordinates,
+            undefined,
+            preferredProviders
+          );
+          if (!cancelled && corridorStations.length > 0) {
+            // NEVER truncate the trip-planner's local `sessionStations` — Bangkok has 500+
+            // stations that would otherwise evict highway corridor chargers (e.g. Hua Hin /
+            // Pranburi / Kui Buri) before `planSmartTrip` ever sees them!
             sessionStations = mergeStationSources(
-              sessionStations,
               corridorStations,
-              sessionStations.length + corridorStations.length
+              sessionStations,
+              corridorStations.length + sessionStations.length
             );
-            setCountryStations((prev) => mergeStationSources(prev, corridorStations, COUNTRY_MAX_RESULTS + corridorStations.length));
+            setCountryStations((prev) =>
+              capStationsAroundCenter(
+                mergeStationSources(corridorStations, prev, corridorStations.length + prev.length),
+                center,
+                MAX_STORED_STATIONS,
+                pinnedStationIdsRef.current
+              )
+            );
           }
         } catch (error) {
           console.warn('[EVMapAdapter] Corridor station fetch failed:', error);
         }
       }
+
+      if (cancelled) return;
 
       const plan = await TripPlannerService.planSmartTrip({
         origin: center,
@@ -473,11 +718,13 @@ export const EVMapAdapter = forwardRef<IMapRef, IMapProviderProps>(({
         preferredMaxChargeSoC,
         airConActive: isAirConActive,
         drivingMode,
+        preferredProviders,
+        strictPreferredProviders,
         fetchRoute: async () => plannedRoute,
+        fetchWaypointsRoute: fetchRealRouteWithWaypoints,
         fetchStations: async (searchCenter, radiusKm) => {
-          // Check if we already queried Google Places near this center within 30km
           const alreadyQueried = queriedRegions.current.some(
-            (c) => getDistanceKm(c, searchCenter) < 30
+            (c) => getDistanceKm(c, searchCenter) < 25
           );
 
           const localMatch = withinRadiusOf(sessionStations, searchCenter, radiusKm);
@@ -487,11 +734,23 @@ export const EVMapAdapter = forwardRef<IMapRef, IMapProviderProps>(({
           }
 
           queriedRegions.current.push(searchCenter);
-          const googleDC = await getGooglePlacesStations(searchCenter, radiusKm);
-          if (googleDC.length > 0) {
-            newGoogleStations.push(...googleDC);
-            sessionStations.push(...googleDC);
-            return mergeStationSources(localMatch, googleDC, localMatch.length + googleDC.length);
+          // Query FREE on-device Apple MapKit + OpenChargeMap + Google Places in parallel for
+          // every hop probe so no highway stretch has blind spots.
+          const [appleHop, ocmHop, googleHop] = await Promise.all([
+            getAppleMapsStations(searchCenter, radiusKm, preferredProviders),
+            getRealStations(searchCenter, radiusKm, [], 40),
+            getGooglePlacesStations(searchCenter, radiusKm),
+          ]);
+          let hopDiscovered = mergeStationSources(appleHop, ocmHop, appleHop.length + ocmHop.length);
+          hopDiscovered = mergeStationSources(hopDiscovered, googleHop, hopDiscovered.length + googleHop.length);
+          if (hopDiscovered.length > 0) {
+            newGoogleStations.push(...hopDiscovered);
+            sessionStations = mergeStationSources(
+              hopDiscovered,
+              sessionStations,
+              hopDiscovered.length + sessionStations.length
+            );
+            return mergeStationSources(localMatch, hopDiscovered, localMatch.length + hopDiscovered.length);
           }
           return localMatch;
         },
@@ -499,26 +758,64 @@ export const EVMapAdapter = forwardRef<IMapRef, IMapProviderProps>(({
 
       if (cancelled) return;
 
-      if (newGoogleStations.length > 0) {
-        setCountryStations((prev) => mergeStationSources(prev, newGoogleStations, prev.length + newGoogleStations.length));
+      if (newGoogleStations.length > 0 || plan.stops.length > 0) {
+        const planPinnedIds = new Set<string>(pinnedStationIdsRef.current);
+        for (const s of plan.stops) planPinnedIds.add(s.station.id);
+        if (plan.alternative) {
+          for (const s of plan.alternative.stops) planPinnedIds.add(s.station.id);
+        }
+        const extraStations = [
+          ...plan.stops.map((s) => s.station),
+          ...(plan.alternative?.stops.map((s) => s.station) ?? []),
+          ...newGoogleStations,
+        ];
+        if (extraStations.length > 0) {
+          setCountryStations((prev) =>
+            capStationsAroundCenter(
+              mergeStationSources(extraStations, prev, extraStations.length + prev.length),
+              center,
+              MAX_STORED_STATIONS,
+              planPinnedIds
+            )
+          );
+        }
       }
 
       setTripPlan(plan);
       if (onTripPlanChange) onTripPlanChange({ plan, isCalculating: false });
     };
 
-    planTrip();
+    // Debounce 250 ms so rapid SoC slider or provider-chip taps coalesce into one clean plan
+    const debounceTimer = setTimeout(() => {
+      if (!cancelled) {
+        void planTrip();
+      }
+    }, 250);
+
     return () => {
       cancelled = true;
+      clearTimeout(debounceTimer);
     };
-    // Re-plans on any input that feeds `planSmartTrip` — including `drivingMode`, so switching
-    // City/Mixed/Highway recalculates the whole trip (reachability, stop count, charge amounts),
-    // not just the main panel's standalone range figure.
-  }, [destination, center.latitude, center.longitude, activeVehicle, currentSoC, targetReserveSoC, preferredMaxChargeSoC, isAirConActive, drivingMode, countryStationsLoaded]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    destination,
+    quantizedOriginLat,
+    quantizedOriginLng,
+    activeVehicle,
+    currentSoC,
+    targetReserveSoC,
+    preferredMaxChargeSoC,
+    isAirConActive,
+    drivingMode,
+    preferredProviders,
+    strictPreferredProviders,
+    countryStationsLoaded,
+    isAppActive,
+  ]);
 
   // Theme support
   const t = getTheme(themeMode);
-  const cardBg = t.bg;
+  const cardBg = t.surfaceGlass;
   const cardBorder = t.border;
   const textColor = t.textPrimary;
   const subTextColor = t.textSecondary;
@@ -548,36 +845,91 @@ export const EVMapAdapter = forwardRef<IMapRef, IMapProviderProps>(({
     }
   }, [selectedStation]);
 
-  // Coordinates for the safe & max range polygons. Sourced from a real road-network isochrone
-  // (OpenRouteService) whenever an API key is configured, so the shape reflects actual reachable
-  // roads instead of a straight-line radius. Falls back to the offline simulated polygon if no
-  // key is set or the request fails, so the map always has *something* to draw.
+  // 3-tier road-accurate range boundary polygons:
+  //   1. ORS street-level isochrone (when API key is set & range <= 120 km)
+  //   2. OSRM 20-bearing real-road radial probing with coastline clamping + instant cache on slider drags
+  //   3. Smooth driving-mode-aware offline fallback when offline
   const [safeRangePolygonCoords, setSafeRangePolygonCoords] = useState<MapCoordinates[]>([]);
   const [maxRangePolygonCoords, setMaxRangePolygonCoords] = useState<MapCoordinates[]>([]);
 
   useEffect(() => {
     let cancelled = false;
 
-    // Debounced so dragging a range slider — which re-renders this component on every tick —
-    // doesn't fire an isochrone request per frame.
+    if (maxRadiusKm <= 0) {
+      setSafeRangePolygonCoords([]);
+      setMaxRangePolygonCoords([]);
+      return;
+    }
+
+    // Fast path: if a valid OSRM radial profile is already cached for this location,
+    // update both polygons synchronously (0 ms lag on slider drags!).
+    const cached = getCachedRangeBoundaryPolygons(center, safeRadiusKm, maxRadiusKm);
+    if (cached) {
+      setSafeRangePolygonCoords(cached.safePolygon);
+      setMaxRangePolygonCoords(cached.maxPolygon);
+      setRangeBoundarySource(cached.source);
+      return;
+    }
+
+    // Seed an immediate placeholder on first empty render so the map is never blank while OSRM/ORS resolves.
+    setSafeRangePolygonCoords((prev) =>
+      safeRadiusKm <= 0
+        ? []
+        : prev.length > 0
+        ? prev
+        : RangeCalculator.generateRoadRangePolygon(center, safeRadiusKm, 72, drivingMode)
+    );
+    setMaxRangePolygonCoords((prev) =>
+      prev.length > 0
+        ? prev
+        : RangeCalculator.generateRoadRangePolygon(center, maxRadiusKm, 72, drivingMode)
+    );
+
     const timer = setTimeout(async () => {
-      const [safeIsochrone, maxIsochrone] = await Promise.all([
-        fetchIsochronePolygon(center, safeRadiusKm),
-        fetchIsochronePolygon(center, maxRadiusKm),
-      ]);
+      const result = await fetchRangeBoundaryPolygons(center, safeRadiusKm, maxRadiusKm, drivingMode);
       if (cancelled) return;
 
-      setSafeRangePolygonCoords(safeIsochrone ?? RangeCalculator.generateRoadRangePolygon(center, safeRadiusKm));
-      setMaxRangePolygonCoords(maxIsochrone ?? RangeCalculator.generateRoadRangePolygon(center, maxRadiusKm));
-    }, 400);
+      setSafeRangePolygonCoords(result.safePolygon);
+      setMaxRangePolygonCoords(result.maxPolygon);
+      setRangeBoundarySource(result.source);
+    }, 220);
 
     return () => {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [center.latitude, center.longitude, safeRadiusKm, maxRadiusKm]);
+  }, [center.latitude, center.longitude, safeRadiusKm, maxRadiusKm, drivingMode, setRangeBoundarySource]);
 
-  const isZoomedIn = region.latitudeDelta < 0.12;
+  // Share live stations & road-accurate range polygons upstream for Apple CarPlay & Car Mode HUD
+  // Debounced & paused in background so slider drags never hammer upstream serialization.
+  useEffect(() => {
+    if (!isAppActive || !onMapDataSnapshot) return;
+    const timer = setTimeout(() => {
+      onMapDataSnapshot({
+        stations: countryStations,
+        safePolygon: safeRangePolygonCoords,
+        maxPolygon: maxRangePolygonCoords,
+      });
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [countryStations, safeRangePolygonCoords, maxRangePolygonCoords, onMapDataSnapshot, isAppActive]);
+
+  const zoomTier: 'far' | 'mid' | 'close' =
+    region.latitudeDelta <= 0.045 ? 'close' : region.latitudeDelta <= 0.14 ? 'mid' : 'far';
+
+  // Viewport-culled & spatially clustered stations (max 60 zoomed out / 85 zoomed in) — keeps
+  // iOS MapKit fast and responsive even when 600+ stations are cached across Thailand.
+  const visibleMapStations = useMemo(() => {
+    const typeFiltered =
+      chargerTypeFilter === 'ALL'
+        ? countryStations
+        : countryStations.filter((s) => s.type === chargerTypeFilter);
+    return selectVisibleMapStations(typeFiltered, region, {
+      preferredProviders,
+      strictPreferredProviders,
+      pinnedStationIds,
+    });
+  }, [countryStations, chargerTypeFilter, region, preferredProviders, strictPreferredProviders, pinnedStationIds]);
 
   // Fetches current GPS location to update center pin, or re-centers on existing pin coordinates
   const handleLocateAndRecenter = async () => {
@@ -630,6 +982,42 @@ export const EVMapAdapter = forwardRef<IMapRef, IMapProviderProps>(({
     }
   };
 
+  const regionRef = useRef(region);
+  regionRef.current = region;
+
+  // Tapping a spatial cluster smoothly zooms into that area instead of randomly opening one pin
+  const handlePressCluster = useCallback((coords: MapCoordinates) => {
+    const cur = regionRef.current;
+    const nextLatDelta = Math.max(0.025, cur.latitudeDelta * 0.42);
+    const nextLngDelta = Math.max(0.025, cur.longitudeDelta * 0.42);
+    mapRef.current?.animateToRegion(
+      {
+        latitude: coords.latitude,
+        longitude: coords.longitude,
+        latitudeDelta: nextLatDelta,
+        longitudeDelta: nextLngDelta,
+      },
+      380
+    );
+  }, []);
+
+  // Intentional long-press (~0.5s) drops a destination pin — stray single taps never hijack the trip!
+  const handleMapLongPress = useCallback(
+    (coords: MapCoordinates) => {
+      Vibration.vibrate(15);
+      onSelectStation(null);
+      onSelectDestination(coords);
+    },
+    [onSelectDestination, onSelectStation]
+  );
+
+  // Plain single tap on empty map only dismisses an open station detail card
+  const handleMapTap = useCallback(() => {
+    if (selectedStation) {
+      onSelectStation(null);
+    }
+  }, [selectedStation, onSelectStation]);
+
   const mapInitialRegion = useMemo(() => {
     return {
       latitude: center.latitude,
@@ -646,6 +1034,7 @@ export const EVMapAdapter = forwardRef<IMapRef, IMapProviderProps>(({
         ref={mapRef}
         style={styles.map}
         provider={PROVIDER_DEFAULT}
+        userInterfaceStyle={themeMode}
         initialRegion={mapInitialRegion}
         onRegionChangeComplete={(nextRegion) => {
           // Only update state if the center panned or delta changed by a significant threshold
@@ -659,7 +1048,8 @@ export const EVMapAdapter = forwardRef<IMapRef, IMapProviderProps>(({
             setRegion(nextRegion);
           }
         }}
-        onPress={(e) => onSelectDestination(e.nativeEvent.coordinate)}
+        onPress={handleMapTap}
+        onLongPress={(e) => handleMapLongPress(e.nativeEvent.coordinate)}
       >
         {/* User EV Current Location Marker */}
         <CurrentLocationMarker
@@ -673,17 +1063,20 @@ export const EVMapAdapter = forwardRef<IMapRef, IMapProviderProps>(({
             onCenterChange?.(coords);
           }}
           backgroundColor={t.surface}
-          borderColor={t.brand}
+          borderColor={vehicleColor || t.brand}
+          carColor={vehicleColor || t.brand}
         />
 
-        {/* Outer Polygon: Max Range (0% SoC reserve) */}
+        {/* Outer Polygon: Max Range (0% SoC theoretical outer boundary) */}
         {maxRangePolygonCoords.length > 0 && (
           <Polygon
             coordinates={maxRangePolygonCoords}
-            strokeColor={t.reserve} // Amber — theoretical max buffer
-            strokeWidth={2}
-            fillColor="rgba(245, 158, 11, 0.06)" // Light tint for outer bounds
-            lineDashPattern={[6, 6]} // Dashed border line
+            strokeColor={mapColors.maxStroke}
+            strokeWidth={1.8}
+            fillColor={mapColors.maxFill}
+            lineDashPattern={[6, 6]}
+            lineJoin="round"
+            lineCap="round"
           />
         )}
 
@@ -691,139 +1084,167 @@ export const EVMapAdapter = forwardRef<IMapRef, IMapProviderProps>(({
         {safeRangePolygonCoords.length > 0 && (
           <Polygon
             coordinates={safeRangePolygonCoords}
-            strokeColor={t.brand} // Teal — safely reachable
-            strokeWidth={3}
-            fillColor="rgba(45, 212, 191, 0.16)" // Tint fill
+            strokeColor={mapColors.safeStroke}
+            strokeWidth={2.2}
+            fillColor={mapColors.safeFill}
+            lineJoin="round"
+            lineCap="round"
           />
         )}
 
-        {/* All EV Charging Stations in the country */}
-        {countryStations.map((station) => (
-          <StationMarker key={station.id} station={station} isZoomedIn={isZoomedIn} onSelect={onSelectStation} />
+        {/* Viewport-culled & spatially clustered Branded EV Charging Stations (capped at 60-85 native pins) */}
+        {visibleMapStations.map((item) => (
+          <StationMarker
+            key={item.station.id}
+            station={item.station}
+            clusterCount={item.clusterCount}
+            isPreferred={item.isPreferred}
+            hasPreferredInCluster={item.hasPreferredInCluster}
+            providerBadge={item.providerBadge}
+            providerColor={item.providerColor}
+            zoomTier={zoomTier}
+            onSelect={onSelectStation}
+            onPressCluster={handlePressCluster}
+          />
         ))}
 
-        {/* Alternative route (if one was found) — drawn muted/thin and underneath the primary route
-            by default. While its backup station is being compared (see TripItinerary's "View on
-            map to compare"), draw it solid and brand-colored instead so the direction to the
-            backup stop reads clearly against the primary route. */}
-        {destination && tripPlan?.alternative && (() => {
-          const isComparingAlt = !!comparingStationId && tripPlan.alternative!.stops.some((s) => s.station.id === comparingStationId);
-          return tripPlan.alternative!.legs.map((leg, index) => (
-            <Polyline
-              key={`alt-leg-${index}`}
-              coordinates={leg.coordinates}
-              strokeColor={isComparingAlt ? t.brand : t.textTertiary}
-              strokeWidth={isComparingAlt ? 5 : 3}
-              lineDashPattern={isComparingAlt ? undefined : [4, 6]}
-              zIndex={isComparingAlt ? 3 : 1}
-            />
-          ));
-        })()}
+        {/* Background (non-focused) suggested plan — drawn muted dashed underneath while comparing
+            Plan 1 ↔ Plan 2, and hidden cleanly once the user confirms a plan! */}
+        {(() => {
+          if (!destination || !tripPlan) return null;
+          const hasAlt = Boolean(tripPlan.alternative?.reachable);
+          const isViewingAlt = hasAlt && activePlanIndex === 1;
+          const focusedPlan = isViewingAlt ? tripPlan.alternative! : tripPlan;
+          const backgroundPlan = !isPlanConfirmed && hasAlt ? (isViewingAlt ? tripPlan : tripPlan.alternative!) : null;
+          const bgPlanNumber = isViewingAlt ? 1 : 2;
+          const focusedPlanNumber = isViewingAlt ? 2 : 1;
 
-        {/* Backup route's charging stop(s) — always shown so the suggested (primary) stop and
-            the backup stop can be visually compared, with a hollow "B" badge to distinguish them
-            from the primary's filled numbered badges; the one currently being compared is
-            enlarged and brand-colored. */}
-        {destination && tripPlan?.alternative && tripPlan.alternative.stops.map((stop, index) => {
-          const isComparing = comparingStationId === stop.station.id;
           return (
-            <Marker
-              key={`alt-stop-${stop.station.id}`}
-              coordinate={{ latitude: stop.station.latitude, longitude: stop.station.longitude }}
-              anchor={{ x: 0.5, y: 1.4 }}
-              zIndex={isComparing ? 51 : 40}
-            >
-              <View
-                style={[
-                  styles.altStopBadge,
-                  {
-                    borderColor: isComparing ? t.brand : t.textTertiary,
-                    backgroundColor: t.bg,
-                    transform: [{ scale: isComparing ? 1.2 : 1 }],
-                  },
-                ]}
-              >
-                <Text style={[styles.altStopBadgeText, { color: isComparing ? t.brand : t.textTertiary }]}>B</Text>
-              </View>
-              <Callout tooltip>
-                <View style={styles.calloutContainer}>
-                  <Text style={styles.calloutTitle}>Backup stop {index + 1} · {stop.station.name}</Text>
-                  <View style={styles.calloutBadgeRow}>
-                    <View style={[styles.calloutBadge, stop.station.type === 'DC' ? styles.badgeDC : styles.badgeAC]}>
-                      <Text style={styles.calloutBadgeText}>{stop.station.powerKW} kW {stop.station.type}</Text>
+            <>
+              {backgroundPlan &&
+                backgroundPlan.legs.map((leg, index) => (
+                  <Polyline
+                    key={`bg-leg-${bgPlanNumber}-${index}`}
+                    coordinates={leg.coordinates}
+                    strokeColor={t.textTertiary}
+                    strokeWidth={3}
+                    lineDashPattern={[4, 6]}
+                    lineJoin="round"
+                    lineCap="round"
+                    zIndex={1}
+                  />
+                ))}
+
+              {backgroundPlan &&
+                backgroundPlan.stops.map((stop, index) => (
+                  <StaticPinMarker
+                    key={`bg-stop-${bgPlanNumber}-${stop.station.id}`}
+                    coordinate={{ latitude: stop.station.latitude, longitude: stop.station.longitude }}
+                    anchor={{ x: 0.5, y: 1.4 }}
+                    zIndex={38}
+                    visualKey={`bg-${bgPlanNumber}-${stop.station.id}-${themeMode}`}
+                  >
+                    <View
+                      style={[
+                        styles.altStopBadge,
+                        {
+                          borderColor: t.textTertiary,
+                          backgroundColor: t.bg,
+                        },
+                      ]}
+                    >
+                      <Text style={[styles.altStopBadgeText, { color: t.textTertiary }]}>
+                        P{bgPlanNumber}
+                      </Text>
                     </View>
-                  </View>
-                  <Text style={styles.calloutDetails}>
-                    Charge {stop.arrivalSoC}% → {stop.departureSoC}% (+{stop.energyAddedKWh} kWh)
-                  </Text>
-                  <Text style={styles.calloutDetails}>
-                    ~{Math.round(stop.chargeTimeMinutes)} min charging stop
-                  </Text>
-                </View>
-              </Callout>
-            </Marker>
+                    <Callout tooltip>
+                      <View style={styles.calloutContainer}>
+                        <Text style={styles.calloutTitle}>
+                          Plan {bgPlanNumber} · Stop {index + 1} · {stop.station.name}
+                        </Text>
+                        <Text style={styles.calloutDetails}>
+                          {stop.station.powerKW} kW {stop.station.type} · {stop.arrivalSoC}% → {stop.departureSoC}%
+                        </Text>
+                      </View>
+                    </Callout>
+                  </StaticPinMarker>
+                ))}
+
+              {/* Focused / Confirmed Smart Trip Routing Polylines */}
+              {focusedPlan.legs.map((leg, index) => {
+                const isFinalLeg = index === focusedPlan.legs.length - 1;
+                const isSafeSegment = focusedPlan.reachable && isFinalLeg;
+                return (
+                  <Polyline
+                    key={`focused-leg-${focusedPlanNumber}-${index}`}
+                    coordinates={leg.coordinates}
+                    strokeColor={focusedPlan.reachable ? (isSafeSegment ? t.success : t.brand) : t.danger}
+                    strokeWidth={5}
+                    lineDashPattern={focusedPlan.reachable ? undefined : [6, 6]}
+                    lineJoin="round"
+                    lineCap="round"
+                    zIndex={3}
+                  />
+                );
+              })}
+
+              {/* Total route failure fallback straight indicator line */}
+              {!focusedPlan.reachable && focusedPlan.legs.length === 0 && (
+                <Polyline
+                  coordinates={[center, destination]}
+                  strokeColor={t.danger}
+                  strokeWidth={5}
+                  lineDashPattern={[6, 6]}
+                />
+              )}
+
+              {/* Numbered Charging Stop Markers along the focused / confirmed plan */}
+              {focusedPlan.stops.map((stop, index) => {
+                const brand = matchStationProvider(stop.station);
+                return (
+                  <StaticPinMarker
+                    key={`focused-stop-${focusedPlanNumber}-${stop.station.id}`}
+                    coordinate={{ latitude: stop.station.latitude, longitude: stop.station.longitude }}
+                    anchor={{ x: 0.5, y: 1.4 }}
+                    zIndex={50}
+                    visualKey={`focused-${focusedPlanNumber}-${stop.station.id}-${index}-${themeMode}`}
+                  >
+                    <View
+                      style={[
+                        styles.stopBadge,
+                        { borderColor: t.bg, backgroundColor: brand?.color || mapColors.chargerAC },
+                      ]}
+                    >
+                      <Text style={styles.stopBadgeText}>{index + 1}</Text>
+                    </View>
+                    <Callout tooltip>
+                      <View style={styles.calloutContainer}>
+                        <Text style={styles.calloutTitle}>
+                          Plan {focusedPlanNumber} · Stop {index + 1} · {stop.station.name}
+                        </Text>
+                        <View style={styles.calloutBadgeRow}>
+                          <View style={[styles.calloutBadge, stop.station.type === 'DC' ? styles.badgeDC : styles.badgeAC]}>
+                            <Text style={styles.calloutBadgeText}>{stop.station.powerKW} kW {stop.station.type}</Text>
+                          </View>
+                        </View>
+                        <Text style={styles.calloutDetails}>
+                          Charge {stop.arrivalSoC}% → {stop.departureSoC}% (+{stop.energyAddedKWh} kWh)
+                        </Text>
+                        <Text style={styles.calloutDetails}>
+                          ~{Math.round(stop.chargeTimeMinutes)} min charging stop
+                        </Text>
+                      </View>
+                    </Callout>
+                  </StaticPinMarker>
+                );
+              })}
+            </>
           );
-        })}
-
-        {/* Draw Smart Trip Routing Polylines — one segment per drive leg, numbered stops in between */}
-        {destination && tripPlan && tripPlan.legs.map((leg, index) => {
-          const isFinalLeg = index === tripPlan.legs.length - 1;
-          const isSafeSegment = tripPlan.reachable && isFinalLeg;
-          return (
-            <Polyline
-              key={`leg-${index}`}
-              coordinates={leg.coordinates}
-              strokeColor={tripPlan.reachable ? (isSafeSegment ? t.success : t.brand) : t.danger}
-              strokeWidth={5}
-              lineDashPattern={tripPlan.reachable ? undefined : [6, 6]}
-              zIndex={2}
-            />
-          );
-        })}
-
-        {/* Total route failure (no OSRM route found at all) — fall back to a straight indicator line */}
-        {destination && tripPlan && !tripPlan.reachable && tripPlan.legs.length === 0 && (
-          <Polyline
-            coordinates={[center, destination]}
-            strokeColor={t.danger}
-            strokeWidth={5}
-            lineDashPattern={[6, 6]}
-          />
-        )}
-
-        {/* Numbered Charging Stop Markers along the smart route */}
-        {tripPlan?.stops.map((stop, index) => (
-          <Marker
-            key={`stop-${stop.station.id}`}
-            coordinate={{ latitude: stop.station.latitude, longitude: stop.station.longitude }}
-            anchor={{ x: 0.5, y: 1.4 }}
-            zIndex={50}
-          >
-            <View style={[styles.stopBadge, { borderColor: t.bg }]}>
-              <Text style={styles.stopBadgeText}>{index + 1}</Text>
-            </View>
-            <Callout tooltip>
-              <View style={styles.calloutContainer}>
-                <Text style={styles.calloutTitle}>Stop {index + 1} · {stop.station.name}</Text>
-                <View style={styles.calloutBadgeRow}>
-                  <View style={[styles.calloutBadge, stop.station.type === 'DC' ? styles.badgeDC : styles.badgeAC]}>
-                    <Text style={styles.calloutBadgeText}>{stop.station.powerKW} kW {stop.station.type}</Text>
-                  </View>
-                </View>
-                <Text style={styles.calloutDetails}>
-                  Charge {stop.arrivalSoC}% → {stop.departureSoC}% (+{stop.energyAddedKWh} kWh)
-                </Text>
-                <Text style={styles.calloutDetails}>
-                  ~{Math.round(stop.chargeTimeMinutes)} min charging stop
-                </Text>
-              </View>
-            </Callout>
-          </Marker>
-        ))}
+        })()}
 
         {/* Destination Marker */}
         {destination && (
-          <Marker
+          <StaticPinMarker
             coordinate={destination}
             title="Destination"
             description={
@@ -833,11 +1254,12 @@ export const EVMapAdapter = forwardRef<IMapRef, IMapProviderProps>(({
                 ? `${tripPlan.stops.length} charging stop${tripPlan.stops.length > 1 ? 's' : ''} required`
                 : 'Out of range — no viable charging route found'
             }
+            visualKey="destination-flag"
           >
             <View style={styles.destinationMarker}>
               <FontAwesome name="flag" size={12} color="#ffffff" />
             </View>
-          </Marker>
+          </StaticPinMarker>
         )}
       </MapView>
 
@@ -847,6 +1269,14 @@ export const EVMapAdapter = forwardRef<IMapRef, IMapProviderProps>(({
         <Animated.View
           style={[
             styles.detailCard,
+            elevation(themeMode, 'medium'),
+            isCompactLandscape
+              ? {
+                  bottom: Math.max(12, insets.bottom),
+                  width: Math.min(360, viewportWidth - insets.left - insets.right - 32),
+                  maxHeight: viewportHeight - Math.max(insets.top, 12) - Math.max(insets.bottom, 12) - 16,
+                }
+              : null,
             {
               opacity: cardAnim,
               backgroundColor: cardBg,
@@ -864,12 +1294,23 @@ export const EVMapAdapter = forwardRef<IMapRef, IMapProviderProps>(({
         >
           <View style={styles.detailCardHeader}>
             <Text style={[styles.detailCardTitle, { color: textColor }]}>{renderedStation.name}</Text>
-            <TouchableOpacity onPress={() => onSelectStation(null)} style={styles.closeButton}>
-              <Text style={styles.closeButtonText}>✕</Text>
+            <TouchableOpacity
+              onPress={() => onSelectStation(null)}
+              style={[styles.closeButton, { backgroundColor: t.surfaceRaised }]}
+            >
+              <FontAwesome name="close" size={12} color={subTextColor} />
             </TouchableOpacity>
           </View>
           
           <View style={styles.detailBadgeRow}>
+            {(() => {
+              const brand = matchStationProvider(renderedStation);
+              return brand ? (
+                <View style={[styles.detailBadge, { backgroundColor: brand.color }]}>
+                  <Text style={styles.detailBadgeText}>{brand.shortName}</Text>
+                </View>
+              ) : null;
+            })()}
             <View style={[styles.detailBadge, renderedStation.type === 'DC' ? styles.badgeDC : styles.badgeAC]}>
               <Text style={styles.detailBadgeText}>
                 <FontAwesome name={renderedStation.type === 'DC' ? 'bolt' : 'plug'} size={10} color="#fff" />{' '}
@@ -926,13 +1367,13 @@ export const EVMapAdapter = forwardRef<IMapRef, IMapProviderProps>(({
               ? { latitude: primaryStop.latitude, longitude: primaryStop.longitude }
               : undefined;
 
-            const openDirections = () => {
-              const url = buildGoogleMapsDirectionsUrl(
+            const launchStationDirections = () => {
+              void openDirections(
                 { latitude: renderedStation.latitude, longitude: renderedStation.longitude },
-                { origin: directionsOrigin }
-              );
-              Linking.openURL(url).catch((err) =>
-                Alert.alert('Error', 'Cannot open Google Maps: ' + err.message)
+                {
+                  origin: directionsOrigin,
+                  destinationLabel: renderedStation.name,
+                }
               );
             };
 
@@ -941,24 +1382,24 @@ export const EVMapAdapter = forwardRef<IMapRef, IMapProviderProps>(({
                 style={styles.directionsButton}
                 onPress={() => {
                   // See `isSimulated` on `ChargingStation` — a synthetic placeholder location,
-                  // not a confirmed real charger, so Google Maps may fail to route there at all.
+                  // not a confirmed real charger, so navigation apps may fail to route there at all.
                   if (renderedStation.isSimulated) {
                     Alert.alert(
                       'Estimated Charging Location',
-                      "This is a simulated placeholder location, not a confirmed real-world station — Google Maps may not be able to find a route to it. Continue anyway?",
+                      "This is a simulated placeholder location, not a confirmed real-world station — your maps app may not be able to find a route to it. Continue anyway?",
                       [
                         { text: 'Cancel', style: 'cancel' },
-                        { text: 'Continue', onPress: openDirections },
+                        { text: 'Continue', onPress: launchStationDirections },
                       ]
                     );
                     return;
                   }
-                  openDirections();
+                  launchStationDirections();
                 }}
               >
                 <Text style={styles.directionsButtonText} numberOfLines={1} ellipsizeMode="tail">
                   <FontAwesome name="location-arrow" size={12} color="#fff" />{' '}
-                  {directionsOrigin ? 'Directions from Suggested Stop' : 'Get Directions in Google Maps'}
+                  {directionsOrigin ? 'Directions from Suggested Stop' : 'Navigate to Station'}
                 </Text>
               </TouchableOpacity>
             );
@@ -973,12 +1414,12 @@ export const EVMapAdapter = forwardRef<IMapRef, IMapProviderProps>(({
 
 const styles = StyleSheet.create({
   container: {
-    ...StyleSheet.absoluteFillObject,
+    ...StyleSheet.absoluteFill,
     justifyContent: 'flex-end',
     alignItems: 'center',
   },
   map: {
-    ...StyleSheet.absoluteFillObject,
+    ...StyleSheet.absoluteFill,
   },
   floatingControls: {
     position: 'absolute',
@@ -1022,20 +1463,122 @@ const styles = StyleSheet.create({
     elevation: 2,
   },
   stationDotMarker: {
-    paddingHorizontal: 5,
-    paddingVertical: 2,
-    borderRadius: radius.sm,
+    paddingHorizontal: 6,
+    paddingVertical: 4,
+    borderRadius: radius.pill,
     borderWidth: 1.5,
     borderColor: '#ffffff',
     backgroundColor: mapColors.surfaceRaised,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 1 },
-    shadowOpacity: 0.2,
-    shadowRadius: 1.41,
-    elevation: 2,
+  },
+  stationClusterMarker: {
+    paddingHorizontal: 7.5,
+    paddingVertical: 4,
+    borderRadius: radius.pill,
+    borderWidth: 1.5,
+    borderColor: 'rgba(255, 255, 255, 0.92)',
+    backgroundColor: 'rgba(15, 23, 42, 0.88)',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 4,
+  },
+  clusterPreferredBorder: {
+    borderColor: '#FDE047',
+  },
+  clusterBrandDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 3.5,
+  },
+  clusterCountText: {
+    fontSize: 10.5,
+    fontWeight: '800',
+    color: '#FFFFFF',
+  },
+  brandPinPill: {
+    paddingHorizontal: 6.5,
+    paddingVertical: 3.5,
+    borderRadius: radius.pill,
+    borderWidth: 1.5,
+    borderColor: 'rgba(255, 255, 255, 0.94)',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  brandPinPreferred: {
+    borderColor: '#FDE047',
+    borderWidth: 1.8,
+  },
+  brandPinText: {
+    fontSize: 9.5,
+    fontWeight: '800',
+    color: '#FFFFFF',
+    letterSpacing: -0.2,
+  },
+  brandLogoBadge: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: radius.pill,
+    paddingHorizontal: 5,
+    paddingVertical: 1.5,
+  },
+  brandLogoBadgeText: {
+    fontSize: 9,
+    fontWeight: '900',
+    letterSpacing: -0.3,
+  },
+  brandPinMetaText: {
+    fontSize: 9.5,
+    fontWeight: '800',
+    color: '#FFFFFF',
+    marginLeft: 4,
+  },
+  brandPinAvailPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    backgroundColor: 'rgba(0, 0, 0, 0.35)',
+    borderRadius: radius.pill,
+    paddingHorizontal: 5,
+    paddingVertical: 1.5,
+    marginLeft: 4,
+  },
+  brandPinAvailText: {
+    fontSize: 8.5,
+    fontWeight: '700',
+    color: '#FFFFFF',
+  },
+  brandStatusPip: {
+    width: 5.5,
+    height: 5.5,
+    borderRadius: 3,
+    marginLeft: 3.5,
+    borderWidth: 0.75,
+    borderColor: 'rgba(255, 255, 255, 0.85)',
+  },
+  genericPinCircle: {
+    paddingHorizontal: 6,
+    paddingVertical: 4,
+    borderRadius: radius.pill,
+    borderWidth: 1.5,
+    borderColor: 'rgba(255, 255, 255, 0.9)',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  genericPinDC: {
+    backgroundColor: 'rgba(217, 119, 6, 0.92)',
+  },
+  genericPinAC: {
+    backgroundColor: 'rgba(13, 148, 136, 0.92)',
+  },
+  compactStatusDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+    marginLeft: 3,
   },
   dotSlotsText: {
     fontSize: 8,
@@ -1048,6 +1591,10 @@ const styles = StyleSheet.create({
   },
   markerAC: {
     borderColor: mapColors.chargerAC,
+  },
+  markerPreferred: {
+    borderColor: '#FACC15',
+    borderWidth: 2,
   },
   markerEmoji: {
     fontSize: 12,
@@ -1164,7 +1711,11 @@ const styles = StyleSheet.create({
     marginRight: 8,
   },
   closeButton: {
-    padding: 4,
+    width: 28,
+    height: 28,
+    borderRadius: 14,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   closeButtonText: {
     color: mapColors.textSecondary,
@@ -1173,14 +1724,15 @@ const styles = StyleSheet.create({
   },
   detailBadgeRow: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     alignItems: 'center',
     gap: 8,
     marginBottom: 10,
   },
   detailBadge: {
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: radius.xs,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: radius.pill,
   },
   detailBadgeText: {
     color: mapColors.textPrimary,
@@ -1198,25 +1750,25 @@ const styles = StyleSheet.create({
   },
   detailInfoText: {
     color: mapColors.textSecondary,
-    fontSize: 11,
+    fontSize: 11.5,
     marginTop: 4,
-    lineHeight: 15,
+    lineHeight: 16,
   },
   infoLabel: {
     color: mapColors.textTertiary,
     fontWeight: '600',
   },
   directionsButton: {
-    backgroundColor: mapColors.statusAvailable,
+    backgroundColor: '#007AFF',
     borderRadius: radius.md,
-    paddingVertical: 10,
+    paddingVertical: 12,
     alignItems: 'center',
     justifyContent: 'center',
     marginTop: 14,
   },
   directionsButtonText: {
-    color: mapColors.textPrimary,
-    fontSize: 12,
+    color: '#ffffff',
+    fontSize: 13,
     fontWeight: '700',
   },
   stopBadge: {
@@ -1256,21 +1808,26 @@ const styles = StyleSheet.create({
     fontSize: 11,
     fontWeight: '800',
   },
+  currentLocationHalo: {
+    width: 58,
+    height: 58,
+    borderRadius: 29,
+    borderWidth: 1.5,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   currentLocationMarker: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
-    borderWidth: 2,
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    borderWidth: 2.5,
     alignItems: 'center',
     justifyContent: 'center',
     shadowColor: '#000',
-    shadowOffset: { width: 0, height: 2 },
+    shadowOffset: { width: 0, height: 3 },
     shadowOpacity: 0.35,
-    shadowRadius: 4,
-    elevation: 5,
-  },
-  currentLocationEmoji: {
-    fontSize: 18,
+    shadowRadius: 6,
+    elevation: 7,
   },
   destinationMarker: {
     backgroundColor: mapColors.statusOccupied,

@@ -1,23 +1,24 @@
 import { create } from 'zustand';
 import { persist, createJSONStorage } from 'zustand/middleware';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { UserEVProfile, MapCoordinates, RangeCalculationResultWithTime, RecentSearchItem, DrivingMode } from '../types/ev';
-import { PRESET_VEHICLES } from '../constants/presetVehicles';
+import {
+  UserEVProfile,
+  MapCoordinates,
+  RangeCalculationResultWithTime,
+  RecentSearchItem,
+  DrivingMode,
+  RangeBoundarySource,
+} from '../types/ev';
+import { PRESET_VEHICLES, presetToUserProfile } from '../constants/presetVehicles';
 import { RangeCalculator } from '../utils/RangeCalculator';
 import { TripPlannerService } from '../features/tripPlanner/TripPlannerService';
+import type { ElevationProfile, WeatherSnapshot } from '../utils/EnvironmentService';
+import type { AppLanguage } from '../i18n/translations';
 
 const MAX_RECENT_SEARCHES = 8;
+const MAX_RECENT_VEHICLES = 5;
 const PERSIST_DEBOUNCE_MS = 500;
 
-/**
- * `persist`'s internal subscriber fires on *every* `set()` call to the store, not just ones that
- * touch a persisted field — so dragging a slider (which calls `set()` on every step, including
- * `currentSoC`, which isn't even in `partialize` below) was re-serializing the persisted slice and
- * hitting the AsyncStorage native bridge dozens of times a second. That per-tick I/O is what was
- * actually stuttering the drag gesture, not the slider's own rendering. Debouncing the write here
- * — rather than throttling the app state updates themselves — keeps every drag tick fast/in-memory
- * and only touches storage once things settle, with no change to how live the UI feels.
- */
 const debouncedAsyncStorage = {
   getItem: AsyncStorage.getItem,
   removeItem: AsyncStorage.removeItem,
@@ -37,36 +38,44 @@ const debouncedAsyncStorage = {
   })(),
 };
 
-// Convert a preset vehicle into a UserEVProfile
+const PRESET_ID_SET = new Set(PRESET_VEHICLES.map((v) => v.id));
+
 const getProfileFromPreset = (id: string): UserEVProfile => {
   const preset = PRESET_VEHICLES.find((v) => v.id === id) || PRESET_VEHICLES[0];
-  return {
-    id: preset.id,
-    modelName: `${preset.brand} ${preset.model} (${preset.variant})`,
-    batteryCapacityKWh: preset.batteryCapacityKWh,
-    officialRangeKm: preset.officialRangeKm,
-    ratingStandard: preset.ratingStandard,
-    customEfficiencyFactor: 1.0,
-    maxDcChargeKW: preset.maxDcChargeKW,
-    maxAcChargeKW: preset.maxAcChargeKW,
-  };
+  return presetToUserProfile(preset);
 };
 
 interface EVStoreState {
   activeVehicle: UserEVProfile;
   currentSoC: number;
   targetReserveSoC: number;
-  /** Preferred charge limit (%) for trip-planning stops — a battery-health habit (e.g. "usually charge to 80%"). The planner will still charge past this if the remaining trip genuinely needs it. */
   preferredMaxChargeSoC: number;
   isAirConActive: boolean;
-  /** City/Mixed/Highway usage profile — feeds directly into the range formula (see `DrivingMode`). */
   drivingMode: DrivingMode;
   userLocation: MapCoordinates;
+  /** User's custom-added vehicles (catalog presets are read live from `PRESET_VEHICLES`). */
   savedVehicles: UserEVProfile[];
-  /** 'system' dynamically follows the OS light/dark setting; 'light'/'dark' pin it explicitly. */
+  /** Recently selected vehicle IDs for 1-tap switching in VehicleSelectModal. */
+  recentVehicleIds: string[];
+  /** Live source of the range radius polygon currently displayed on the map. */
+  rangeBoundarySource: RangeBoundarySource;
+  /** User's preferred EV charging network IDs (empty = any provider). */
+  preferredProviders: string[];
+  /** When true (and preferredProviders is non-empty), filters map pins & prioritizes preferred networks exclusively when reachable. */
+  strictPreferredProviders: boolean;
   themeMode: 'dark' | 'light' | 'system';
-  /** Recently-selected search results (start/destination), most recent first — reused across both fields so a place picked as a destination once shows up when searching a start point later, and vice versa. */
   recentSearches: RecentSearchItem[];
+  hasCompletedOnboarding: boolean;
+  /** User-chosen paint color for their EV (shown in Dynamic Island, Live Activity & vehicle badge). */
+  vehicleColor: string;
+  /** Quick map filter for charger current type. */
+  chargerTypeFilter: 'ALL' | 'DC' | 'AC';
+  /** Live ambient weather snapshot at vehicle location (from Open-Meteo). */
+  weatherSnapshot: WeatherSnapshot | null;
+  /** Live elevation profile for the active planned route. */
+  routeElevation: ElevationProfile | null;
+  /** App UI language ('en' default, or 'th'). */
+  language: AppLanguage;
 }
 
 interface EVStoreActions {
@@ -77,15 +86,25 @@ interface EVStoreActions {
   toggleAirCon: () => void;
   setDrivingMode: (mode: DrivingMode) => void;
   setUserLocation: (coords: MapCoordinates) => void;
+  setRangeBoundarySource: (source: RangeBoundarySource) => void;
+  togglePreferredProvider: (providerId: string) => void;
+  setPreferredProviders: (providerIds: string[]) => void;
+  clearPreferredProviders: () => void;
+  setStrictPreferredProviders: (strict: boolean) => void;
   addCustomVehicle: (vehicle: UserEVProfile) => void;
   updateVehicle: (vehicle: UserEVProfile) => void;
   deleteVehicle: (id: string) => void;
   getCalculationResult: () => RangeCalculationResultWithTime;
-  /** Cycles the theme preference: system -> light -> dark -> system. */
   toggleThemeMode: () => void;
   addRecentSearch: (item: RecentSearchItem) => void;
   removeRecentSearch: (id: string) => void;
   clearRecentSearches: () => void;
+  completeOnboarding: () => void;
+  setVehicleColor: (color: string) => void;
+  setChargerTypeFilter: (filter: 'ALL' | 'DC' | 'AC') => void;
+  setWeatherSnapshot: (snapshot: WeatherSnapshot | null) => void;
+  setRouteElevation: (elevation: ElevationProfile | null) => void;
+  setLanguage: (language: AppLanguage) => void;
 }
 
 export type EVStore = EVStoreState & EVStoreActions;
@@ -94,8 +113,8 @@ export const useEVStore = create<EVStore>()(
   persist(
     (set, get) => ({
       // --- Default State ---
-      activeVehicle: getProfileFromPreset('tesla-modely-rwd'),
-      currentSoC: 80,
+      activeVehicle: getProfileFromPreset('byd-atto3-ext'),
+      currentSoC: 100,
       targetReserveSoC: 20,
       preferredMaxChargeSoC: 80,
       isAirConActive: true,
@@ -104,44 +123,72 @@ export const useEVStore = create<EVStore>()(
         latitude: 13.7563,
         longitude: 100.5018, // Bangkok
       },
-      savedVehicles: PRESET_VEHICLES.map((v) => ({
-        id: v.id,
-        modelName: `${v.brand} ${v.model} (${v.variant})`,
-        batteryCapacityKWh: v.batteryCapacityKWh,
-        officialRangeKm: v.officialRangeKm,
-        ratingStandard: v.ratingStandard,
-        customEfficiencyFactor: 1.0,
-        maxDcChargeKW: v.maxDcChargeKW,
-        maxAcChargeKW: v.maxAcChargeKW,
-      })),
+      savedVehicles: [],
+      recentVehicleIds: ['byd-atto3-ext', 'tesla-modely-rwd'],
+      rangeBoundarySource: 'OFFLINE',
+      preferredProviders: [],
+      strictPreferredProviders: false,
       themeMode: 'system',
       recentSearches: [],
+      hasCompletedOnboarding: false,
+      vehicleColor: '#FF8ABF',
+      chargerTypeFilter: 'ALL',
+      weatherSnapshot: null,
+      routeElevation: null,
+      language: 'en',
 
       // --- Actions ---
-      setActiveVehicle: (vehicle) => set({ activeVehicle: vehicle }),
+      setActiveVehicle: (vehicle) =>
+        set((state) => {
+          const filtered = state.recentVehicleIds.filter((id) => id !== vehicle.id);
+          return {
+            activeVehicle: vehicle,
+            recentVehicleIds: [vehicle.id, ...filtered].slice(0, MAX_RECENT_VEHICLES),
+          };
+        }),
       setCurrentSoC: (soc) => set({ currentSoC: Math.max(0, Math.min(100, soc)) }),
       setTargetReserveSoC: (reserve) => set({ targetReserveSoC: Math.max(0, Math.min(100, reserve)) }),
       setPreferredMaxChargeSoC: (limit) => set({ preferredMaxChargeSoC: Math.max(20, Math.min(100, limit)) }),
       toggleAirCon: () => set((state) => ({ isAirConActive: !state.isAirConActive })),
       setDrivingMode: (mode) => set({ drivingMode: mode }),
       setUserLocation: (coords) => set({ userLocation: coords }),
+      setRangeBoundarySource: (source) => set({ rangeBoundarySource: source }),
+      togglePreferredProvider: (providerId) =>
+        set((state) => {
+          const exists = state.preferredProviders.includes(providerId);
+          const next = exists
+            ? state.preferredProviders.filter((id) => id !== providerId)
+            : [...state.preferredProviders, providerId];
+          return {
+            preferredProviders: next,
+            strictPreferredProviders: next.length === 0 ? false : state.strictPreferredProviders,
+          };
+        }),
+      setPreferredProviders: (providerIds) =>
+        set((state) => ({
+          preferredProviders: providerIds,
+          strictPreferredProviders: providerIds.length === 0 ? false : state.strictPreferredProviders,
+        })),
+      clearPreferredProviders: () => set({ preferredProviders: [], strictPreferredProviders: false }),
+      setStrictPreferredProviders: (strict) => set({ strictPreferredProviders: strict }),
       addCustomVehicle: (vehicle) =>
         set((state) => ({
-          savedVehicles: [...state.savedVehicles, vehicle],
+          savedVehicles: [...state.savedVehicles.filter((v) => v.id !== vehicle.id), vehicle],
         })),
       updateVehicle: (vehicle) =>
         set((state) => ({
           savedVehicles: state.savedVehicles.map((v) => (v.id === vehicle.id ? vehicle : v)),
-          // Keep the active vehicle's specs in sync if it's the one being edited.
           activeVehicle: state.activeVehicle.id === vehicle.id ? vehicle : state.activeVehicle,
         })),
       deleteVehicle: (id) =>
         set((state) => {
           const savedVehicles = state.savedVehicles.filter((v) => v.id !== id);
-          // Never leave zero vehicles or an active vehicle pointing at a deleted one.
+          const recentVehicleIds = state.recentVehicleIds.filter((rid) => rid !== id);
           const activeVehicle =
-            state.activeVehicle.id === id ? savedVehicles[0] ?? state.activeVehicle : state.activeVehicle;
-          return { savedVehicles: savedVehicles.length > 0 ? savedVehicles : state.savedVehicles, activeVehicle };
+            state.activeVehicle.id === id
+              ? savedVehicles[0] ?? getProfileFromPreset('byd-atto3-ext')
+              : state.activeVehicle;
+          return { savedVehicles, recentVehicleIds, activeVehicle };
         }),
       toggleThemeMode: () =>
         set((state) => ({
@@ -150,36 +197,55 @@ export const useEVStore = create<EVStore>()(
         })),
       addRecentSearch: (item) =>
         set((state) => {
-          // Move to front if already present rather than allowing duplicates.
           const withoutDuplicate = state.recentSearches.filter((r) => r.id !== item.id);
           return { recentSearches: [item, ...withoutDuplicate].slice(0, MAX_RECENT_SEARCHES) };
         }),
       removeRecentSearch: (id) =>
         set((state) => ({ recentSearches: state.recentSearches.filter((r) => r.id !== id) })),
       clearRecentSearches: () => set({ recentSearches: [] }),
+      completeOnboarding: () => set({ hasCompletedOnboarding: true }),
+      setVehicleColor: (color) => set({ vehicleColor: color }),
+      setChargerTypeFilter: (chargerTypeFilter) => set({ chargerTypeFilter }),
+      setWeatherSnapshot: (weatherSnapshot) => set({ weatherSnapshot }),
+      setRouteElevation: (routeElevation) => set({ routeElevation }),
+      setLanguage: (language) => set({ language }),
 
       // --- Computed Selector ---
       getCalculationResult: () => {
-        const { activeVehicle, currentSoC, targetReserveSoC, preferredMaxChargeSoC, isAirConActive, drivingMode } =
-          get();
-        const result = RangeCalculator.calculate({
+        const {
+          activeVehicle,
+          currentSoC,
+          targetReserveSoC,
+          preferredMaxChargeSoC,
+          isAirConActive,
+          drivingMode,
+          weatherSnapshot,
+        } = get();
+        const raw = RangeCalculator.calculate({
           vehicle: activeVehicle,
           currentSoC,
           targetReserveSoC,
           airConActive: isAirConActive,
           drivingMode,
         });
+        const wf = weatherSnapshot?.rangeMultiplier ?? 1;
+        const result =
+          wf === 1
+            ? raw
+            : {
+                ...raw,
+                safeRangeKm: Math.round(raw.safeRangeKm * wf * 10) / 10,
+                maxRangeKm: Math.round(raw.maxRangeKm * wf * 10) / 10,
+                maxBufferRangeKm: Math.round(raw.maxBufferRangeKm * wf * 10) / 10,
+                consumptionWhPerKm:
+                  raw.consumptionWhPerKm > 0 ? Math.round(raw.consumptionWhPerKm / wf) : 0,
+              };
 
-        // Rough time budget: how long to drive the safe range, plus how long to charge back up
-        // afterward. Charging assumes a representative DC fast charger at the vehicle's own max
-        // speed (best case) recharging from the reserve level to the preferred charge limit —
-        // there's no actual trip/charger chosen yet, so this is deliberately an estimate. Drive
-        // time uses the driving mode's own reference speed (city driving covers the same range
-        // more slowly than highway driving does, independent of the range figure itself).
         const avgSpeedKmH = RangeCalculator.getAvgSpeedKmH(drivingMode);
         const estimatedDriveTimeMinutes = (result.safeRangeKm / avgSpeedKmH) * 60;
+        const usableKWh = RangeCalculator.getUsableCapacityKWh(activeVehicle);
         const estimatedChargeTimeMinutes = TripPlannerService.estimateChargeTimeMinutes(
-          activeVehicle.batteryCapacityKWh,
+          usableKWh,
           activeVehicle.maxDcChargeKW,
           'DC',
           targetReserveSoC,
@@ -187,27 +253,50 @@ export const useEVStore = create<EVStore>()(
           activeVehicle.maxDcChargeKW
         );
 
+        const roundedDriveMin = Math.round(estimatedDriveTimeMinutes);
+        const roundedChargeMin = Math.round(estimatedChargeTimeMinutes);
         return {
           ...result,
-          estimatedDriveTimeMinutes: Math.round(estimatedDriveTimeMinutes),
-          estimatedChargeTimeMinutes: Math.round(estimatedChargeTimeMinutes),
-          estimatedTotalTravelTimeMinutes: Math.round(estimatedDriveTimeMinutes + estimatedChargeTimeMinutes),
+          estimatedDriveTimeMinutes: roundedDriveMin,
+          estimatedChargeTimeMinutes: roundedChargeMin,
+          estimatedTotalTravelTimeMinutes: roundedDriveMin + roundedChargeMin,
         };
       },
     }),
     {
       name: 'ev-range-store',
       storage: createJSONStorage(() => debouncedAsyncStorage),
-      // Persist activeVehicle, savedVehicles, targetReserveSoC, preferredMaxChargeSoC, themeMode, drivingMode, and recentSearches
       partialize: (state) => ({
         activeVehicle: state.activeVehicle,
+        currentSoC: state.currentSoC,
         savedVehicles: state.savedVehicles,
+        recentVehicleIds: state.recentVehicleIds,
         targetReserveSoC: state.targetReserveSoC,
         preferredMaxChargeSoC: state.preferredMaxChargeSoC,
         themeMode: state.themeMode,
         drivingMode: state.drivingMode,
+        preferredProviders: state.preferredProviders,
+        strictPreferredProviders: state.strictPreferredProviders,
         recentSearches: state.recentSearches,
+        hasCompletedOnboarding: state.hasCompletedOnboarding,
+        vehicleColor: state.vehicleColor,
+        chargerTypeFilter: state.chargerTypeFilter,
+        language: state.language,
       }),
+      // Strip legacy preset duplicates from savedVehicles when migrating from v1 storage,
+      // while keeping all user-created custom vehicles intact.
+      merge: (persistedState: any, currentState) => {
+        if (!persistedState || typeof persistedState !== 'object') return currentState;
+        const rawSaved: UserEVProfile[] = Array.isArray(persistedState.savedVehicles)
+          ? persistedState.savedVehicles
+          : [];
+        const customOnly = rawSaved.filter((v) => v && v.id && !PRESET_ID_SET.has(v.id));
+        return {
+          ...currentState,
+          ...persistedState,
+          savedVehicles: customOnly,
+        };
+      },
     }
   )
 );

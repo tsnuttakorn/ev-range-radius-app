@@ -1,187 +1,253 @@
-import { RangeCalculationInput, RangeCalculationResult, MapCoordinates, DrivingMode } from '../types/ev';
+import {
+  RangeCalculationInput,
+  RangeCalculationResult,
+  MapCoordinates,
+  DrivingMode,
+  RatingStandard,
+  VehicleBodyType,
+} from '../types/ev';
 
 export class RangeCalculator {
   /**
-   * Standard efficiency factors based on testing standards — how much of the official lab-tested
-   * range typically survives in real-world driving. NEDC is a known outlier among the three: its
-   * test cycle is the least representative of real driving (low, steady speeds, minimal
-   * acceleration), so real-world range consistently lands well below the rated figure even under
-   * favorable conditions — 0.9 reflects that gap explicitly (nudged up twice, from an initial 0.8
-   * then 0.85, after user-reported real-world NEDC range still coming in lower than expected each
-   * time; not calibrated against a specific vehicle's logged numbers — revisit if it's still off
-   * once we have concrete before/after figures to check against, since blind nudges are running
-   * out of room: WLTP is already at its 1.0 ceiling). WLTP and EPA are each set to 1.0,
-   * i.e. the vehicle's *maximum potential* under that standard: both cycles are already
-   * calibrated much closer to real-world driving, so the official rating is treated as the
-   * achievable ceiling rather than something to further discount by default — `customEfficiencyFactor`
-   * (and the AC penalty below) still pull the *estimate* down from there for a specific vehicle/trip.
+   * Real-world mixed-driving (80 km/h, AC off) retention factor by official lab test cycle,
+   * calibrated against EV-Database & Thailand real-world road tests:
+   * - EPA:  0.97 (highway-inclusive US cycle, closest to real life)
+   * - WLTP: 0.89 (European lab avg 46.5 km/h; ~11% optimistic vs 80 km/h real mixed)
+   * - NEDC: 0.80 (older lab avg 33.6 km/h widely quoted in Thailand; ~20% optimistic)
+   * - CLTC: 0.77 (China urban-heavy cycle avg 29 km/h; ~23% optimistic)
    */
-  private static readonly EFFICIENCY_FACTORS = {
-    NEDC: 0.9,
-    WLTP: 1.0,
-    EPA: 1.0,
+  public static readonly EFFICIENCY_FACTORS: Record<Exclude<RatingStandard, 'CUSTOM'>, number> = {
+    EPA: 0.97,
+    WLTP: 0.89,
+    NEDC: 0.80,
+    CLTC: 0.77,
   };
 
   /**
-   * Penalty multiplier for range when Air Conditioning is active. Nudged up from 0.93 alongside
-   * the standards above — see that comment.
-   */
-  private static readonly AIR_CON_PENALTY = 0.95;
-
-  /**
-   * Range multiplier per driving mode, applied on top of the rating-standard factor above — see
-   * `DrivingMode` for the reasoning behind each figure. MIXED is the neutral baseline (1.0) since
-   * that's what the rating standards already approximate.
-   */
-  private static readonly DRIVING_MODE_RANGE_FACTORS: Record<DrivingMode, number> = {
-    CITY: 1.1,
-    MIXED: 1.0,
-    HIGHWAY: 0.8,
-  };
-
-  /**
-   * Reference average speed (km/h) per driving mode, used only for the *time* estimates
-   * (drive/charge minutes) — not the range math itself. Deliberately separate from
-   * `DRIVING_MODE_RANGE_FACTORS`: a slower city speed doesn't imply a shorter city range (the
-   * opposite, if anything, thanks to regen), it just means covering that range takes longer.
+   * Reference average speed (km/h) per driving mode in Thailand:
+   * - CITY:    42 km/h (urban / arterial Bangkok EV cruising with regen)
+   * - MIXED:   80 km/h (suburban + intercity provincial road baseline)
+   * - HIGHWAY: 110 km/h (motorway / Asia Highway cruising)
    */
   private static readonly DRIVING_MODE_AVG_SPEED_KMH: Record<DrivingMode, number> = {
-    CITY: 40,
-    MIXED: 90,
+    CITY: 42,
+    MIXED: 80,
     HIGHWAY: 110,
   };
 
-  /** The reference average speed (km/h) for a given driving mode — see `DRIVING_MODE_AVG_SPEED_KMH`. */
+  private static readonly MIXED_REF_SPEED_KMH = 80;
+
+  /**
+   * Aerodynamic drag share of propulsion energy at 80 km/h (`f_aero`), grouped by body style.
+   * Aerodynamic drag scales with speed squared `(v / 80)^2`, so slippery sedans retain more
+   * highway range while taller/boxier SUVs, MPVs, and pickups experience steeper drag at 110 km/h.
+   */
+  private static readonly BODY_AERO_SHARE_AT_80: Record<VehicleBodyType, number> = {
+    Sedan: 0.30,
+    Coupe: 0.30,
+    Hatchback: 0.34,
+    Crossover: 0.35,
+    SUV: 0.38,
+    MPV: 0.43,
+    Pickup: 0.43,
+  };
+
+  /**
+   * Rolling resistance + stop-and-go kinetic acceleration multiplier per mode:
+   * - CITY:    1.04 (modern EV regenerative braking recovers ~78-82% of urban stop-and-go inertia)
+   * - MIXED:   1.00 (baseline)
+   * - HIGHWAY: 0.95 (steady cruising with minimal braking losses)
+   */
+  private static readonly STOP_GO_ROLLING_FACTOR: Record<DrivingMode, number> = {
+    CITY: 1.04,
+    MIXED: 1.00,
+    HIGHWAY: 0.95,
+  };
+
+  /**
+   * Always-on base vehicle electronics load (BMS, thermal pumps, ECUs, infotainment, DRLs) in kW.
+   * Constant over time, so its Wh/km cost scales inversely with average speed (`350 / v`).
+   */
+  public static readonly BASE_AUX_POWER_KW = 0.35;
+
+  /**
+   * Steady-state EV cabin air-conditioning compressor + blower load in Thailand's tropical
+   * climate (32–36 °C), in kW. Because AC draws roughly constant power over time, its per-km cost
+   * (`1050 / v` Wh/km) is ~25.0 Wh/km in 42 km/h Bangkok traffic vs ~9.5 Wh/km at 110 km/h highway.
+   */
+  public static readonly HVAC_POWER_KW = 1.05;
+
+  /**
+   * Typical straight-line-to-driving ratio per mode when falling back to offline range polygons.
+   */
+  private static readonly OFFLINE_CIRCUITY_RATIO: Record<DrivingMode, number> = {
+    CITY: 0.77,
+    MIXED: 0.81,
+    HIGHWAY: 0.84,
+  };
+
+  /** The reference average speed (km/h) for a given driving mode. */
   public static getAvgSpeedKmH(drivingMode: DrivingMode): number {
     return this.DRIVING_MODE_AVG_SPEED_KMH[drivingMode];
   }
 
-  /**
-   * Helper to round a number to a specific decimal place (default 1)
-   */
+  /** Helper to round a number to a specific decimal place (default 1). */
   private static round(value: number, decimals: number = 1): number {
     const factor = Math.pow(10, decimals);
-    return Math.round(value * factor) / factor;
+    return Math.round(value * factor + 1e-9) / factor;
   }
 
   /**
-   * SoC-independent real-world range (flat-to-empty, 100% SoC) for a vehicle under given
-   * conditions. Factored out so trip planning can convert distance <-> %SoC consumed
-   * without depending on the driver's current battery level.
+   * Usable battery energy (kWh) for a vehicle profile. Respects `usableCapacityRatio` when
+   * provided (clamped to (0, 1]), otherwise treats `batteryCapacityKWh` as usable directly.
+   */
+  public static getUsableCapacityKWh(vehicle: RangeCalculationInput['vehicle']): number {
+    if (vehicle.batteryCapacityKWh <= 0) return 0;
+    const ratio =
+      typeof vehicle.usableCapacityRatio === 'number' &&
+      vehicle.usableCapacityRatio > 0 &&
+      vehicle.usableCapacityRatio <= 1
+        ? vehicle.usableCapacityRatio
+        : 1.0;
+    return vehicle.batteryCapacityKWh * ratio;
+  }
+
+  /**
+   * Physics-grade longitudinal vehicle dynamics energy consumption model (Wh/km):
+   *   1. Anchor mixed-driving total Wh/km at 80 km/h (AC off) from official rating standard
+   *   2. Separate always-on base electronics (`BASE_AUX_POWER_KW / v`) from pure propulsion energy
+   *   3. Scale propulsion into rolling/stop-go inertia + body-type quadratic aerodynamic drag `(v/80)^2`
+   *   4. Add speed-dependent tropical cabin AC load (`HVAC_POWER_KW / v`) when AC is enabled
+   */
+  public static getConsumptionWhPerKm(
+    vehicle: RangeCalculationInput['vehicle'],
+    airConActive: boolean,
+    drivingMode: DrivingMode = 'MIXED'
+  ): number {
+    const usableKWh = this.getUsableCapacityKWh(vehicle);
+    if (usableKWh <= 0 || vehicle.officialRangeKm <= 0 || vehicle.customEfficiencyFactor <= 0) {
+      return 0;
+    }
+
+    const standardFactor =
+      vehicle.ratingStandard === 'CUSTOM'
+        ? 1.0
+        : this.EFFICIENCY_FACTORS[vehicle.ratingStandard] ?? 0.89;
+
+    const baseMixedRangeKm = vehicle.officialRangeKm * standardFactor * vehicle.customEfficiencyFactor;
+    if (baseMixedRangeKm <= 0) return 0;
+
+    // Total real-world Wh/km at MIXED (80 km/h, AC off)
+    const baseMixedTotalWhPerKm = (usableKWh * 1000) / baseMixedRangeKm;
+    const mixedBaseAuxWhPerKm = (this.BASE_AUX_POWER_KW * 1000) / this.MIXED_REF_SPEED_KMH;
+    const mixedPropulsionWhPerKm = Math.max(50, baseMixedTotalWhPerKm - mixedBaseAuxWhPerKm);
+
+    const speedKmH = this.DRIVING_MODE_AVG_SPEED_KMH[drivingMode];
+    const aeroShare = vehicle.bodyType ? this.BODY_AERO_SHARE_AT_80[vehicle.bodyType] : 0.38;
+    const speedRatioSq = Math.pow(speedKmH / this.MIXED_REF_SPEED_KMH, 2);
+    const stopGoFactor = this.STOP_GO_ROLLING_FACTOR[drivingMode];
+
+    const propulsionWhPerKm =
+      mixedPropulsionWhPerKm * ((1 - aeroShare) * stopGoFactor + aeroShare * speedRatioSq);
+
+    const baseAuxWhPerKm = (this.BASE_AUX_POWER_KW * 1000) / speedKmH;
+    const hvacWhPerKm = airConActive ? (this.HVAC_POWER_KW * 1000) / speedKmH : 0;
+
+    return propulsionWhPerKm + baseAuxWhPerKm + hvacWhPerKm;
+  }
+
+  /**
+   * SoC-independent real-world range (100% → 0% SoC) for a vehicle under given conditions.
    */
   public static getEffectiveRangeKm(
     vehicle: RangeCalculationInput['vehicle'],
     airConActive: boolean,
-    // Defaults to MIXED (no adjustment) so existing callers that don't yet pass a driving mode —
-    // e.g. trip planning, which doesn't collect one — keep their prior, unaffected behavior.
     drivingMode: DrivingMode = 'MIXED'
   ): number {
-    let baseFactor = 1.0;
-    if (vehicle.ratingStandard === 'CUSTOM') {
-      baseFactor = vehicle.customEfficiencyFactor;
-    } else {
-      const standardFactor = this.EFFICIENCY_FACTORS[vehicle.ratingStandard] || 1.0;
-      baseFactor = standardFactor * vehicle.customEfficiencyFactor;
-    }
-    const airConPenalty = airConActive ? this.AIR_CON_PENALTY : 1.0;
-    const drivingModeFactor = this.DRIVING_MODE_RANGE_FACTORS[drivingMode];
-    return vehicle.officialRangeKm * baseFactor * airConPenalty * drivingModeFactor;
+    const usableKWh = this.getUsableCapacityKWh(vehicle);
+    const consumptionWhPerKm = this.getConsumptionWhPerKm(vehicle, airConActive, drivingMode);
+    if (usableKWh <= 0 || consumptionWhPerKm <= 0) return 0;
+    return (usableKWh * 1000) / consumptionWhPerKm;
   }
 
   /**
-   * Calculates safe range, max range, usable battery energy, and estimated efficiency.
-   *
-   * @param input Input parameters including the vehicle profile and active drive parameters.
-   * @returns The calculated RangeCalculationResult with rounded values.
+   * Calculates safe range, max range, max buffer range, usable energy, efficiency (kWh/km & Wh/km),
+   * and HVAC range cost.
    */
   public static calculate(input: RangeCalculationInput): RangeCalculationResult {
     const { vehicle, currentSoC, targetReserveSoC, airConActive, drivingMode } = input;
 
-    // 1-3. Total Real-World Range (flat-to-empty, 100% SoC)
+    const clampedSoC = Math.max(0, Math.min(100, currentSoC));
+    const clampedReserve = Math.max(0, Math.min(100, targetReserveSoC));
+    const usableCapacityKWh = this.getUsableCapacityKWh(vehicle);
+
     const totalRealWorldRangeKm = this.getEffectiveRangeKm(vehicle, airConActive, drivingMode);
+    const consumptionWhPerKm = this.getConsumptionWhPerKm(vehicle, airConActive, drivingMode);
 
-    // 4. Net Usable SoC %
-    const netUsableSoC = Math.max(0, currentSoC - targetReserveSoC);
-
-    // Edge case check for no real range or battery size
-    if (totalRealWorldRangeKm <= 0 || vehicle.batteryCapacityKWh <= 0) {
+    if (totalRealWorldRangeKm <= 0 || usableCapacityKWh <= 0 || consumptionWhPerKm <= 0) {
       return {
         safeRangeKm: 0,
         maxRangeKm: 0,
         maxBufferRangeKm: 0,
         usableBatteryKWh: 0,
         estimatedEfficiencyKWhPerKm: 0,
+        consumptionWhPerKm: 0,
+        hvacImpactKm: 0,
       };
     }
 
-    // 5. Safe Range (remaining km until target reserve SoC is reached)
+    const netUsableSoC = Math.max(0, clampedSoC - clampedReserve);
     const safeRangeKm = totalRealWorldRangeKm * (netUsableSoC / 100);
+    const maxRangeKm = totalRealWorldRangeKm * (clampedSoC / 100);
 
-    // 6. Max Range (theoretical maximum until completely flat) — deliberately ignores the reserve
-    // buffer; it represents driving straight past it to 0% SoC, so it's the outer boundary the
-    // map draws, not a "safe" figure.
-    const maxRangeKm = totalRealWorldRangeKm * (Math.max(0, currentSoC) / 100);
-
-    // 6b. Max Buffer Range: best-case range at a full charge while still respecting the reserve
-    // buffer. Independent of current SoC (unlike safeRangeKm) — "the most I could plan a trip
-    // for," not "what's reachable right now."
-    const netUsableSoCAtFull = Math.max(0, 100 - targetReserveSoC);
+    const netUsableSoCAtFull = Math.max(0, 100 - clampedReserve);
     const maxBufferRangeKm = totalRealWorldRangeKm * (netUsableSoCAtFull / 100);
 
-    // 7. Usable battery energy remaining
-    const usableBatteryKWh = (netUsableSoC / 100) * vehicle.batteryCapacityKWh;
+    const usableBatteryKWh = (netUsableSoC / 100) * usableCapacityKWh;
+    const estimatedEfficiencyKWhPerKm = consumptionWhPerKm / 1000;
 
-    // 8. Estimated Efficiency under current conditions (kWh / km)
-    const estimatedEfficiencyKWhPerKm = vehicle.batteryCapacityKWh / totalRealWorldRangeKm;
+    let hvacImpactKm = 0;
+    if (airConActive && netUsableSoC > 0) {
+      const rangeWithoutAc = this.getEffectiveRangeKm(vehicle, false, drivingMode) * (netUsableSoC / 100);
+      hvacImpactKm = Math.max(0, rangeWithoutAc - safeRangeKm);
+    }
 
     return {
       safeRangeKm: this.round(safeRangeKm),
       maxRangeKm: this.round(maxRangeKm),
       maxBufferRangeKm: this.round(maxBufferRangeKm),
       usableBatteryKWh: this.round(usableBatteryKWh),
-      estimatedEfficiencyKWhPerKm: this.round(estimatedEfficiencyKWhPerKm, 3), // higher precision for efficiency
+      estimatedEfficiencyKWhPerKm: this.round(estimatedEfficiencyKWhPerKm, 3),
+      consumptionWhPerKm: Math.round(consumptionWhPerKm),
+      hvacImpactKm: this.round(hvacImpactKm),
     };
   }
 
   /**
-   * Offline fallback only — generates a set of coordinates forming an organic, *simulated*
-   * road-distance polygon. Uses seed values from the latitude and longitude so the shape morphs
-   * organically as the user moves their vehicle, but it is not derived from real road data.
-   *
-   * `EVMapAdapter` prefers a real road-network isochrone from `RouteService.fetchIsochronePolygon`
-   * (OpenRouteService) and only drops down to this when no API key is configured or the request
-   * fails, so the map always has something to draw.
+   * Offline fallback only — generates a clean, mode-aware road-circuity boundary circle when
+   * neither ORS isochrones nor OSRM real-road radial probing are available.
    */
   public static generateRoadRangePolygon(
     center: MapCoordinates,
     radiusKm: number,
-    pointsCount: number = 40
+    pointsCount: number = 72,
+    drivingMode: DrivingMode = 'MIXED'
   ): MapCoordinates[] {
     if (radiusKm <= 0) return [];
-    
+
     const points: MapCoordinates[] = [];
-    const earthRadius = 6371; // km
+    const earthRadius = 6371;
     const latRad = (center.latitude * Math.PI) / 180;
     const lngRad = (center.longitude * Math.PI) / 180;
 
-    // Use center coordinates to create a stable pseudo-random seed
-    const seed = Math.sin(center.latitude) * Math.cos(center.longitude);
+    const baseRatio = this.OFFLINE_CIRCUITY_RATIO[drivingMode] ?? 0.81;
+    const actualRangeKm = radiusKm * baseRatio;
+    const distRatio = actualRangeKm / earthRadius;
 
     for (let i = 0; i < pointsCount; i++) {
       const angle = (i * 360) / pointsCount;
       const angleRad = (angle * Math.PI) / 180;
 
-      // Improved fallback formula:
-      // Real-world road circuity factor (tortuosity) is typically around 1.15 to 1.30.
-      // Therefore, the straight-line radial distance is roughly 77% to 87% of the driving range.
-      // We simulate this with a base of 0.81 and a gentle variation to represent road networks organically
-      // without extreme distortions.
-      const baseRatio = 0.81;
-      const wave = 0.04 * Math.sin(angleRad * 4 + seed * 2) + 0.02 * Math.cos(angleRad * 7);
-      const actualRangeKm = radiusKm * (baseRatio + wave);
-
-      // Calculate destination coordinate using bearing
-      const distRatio = actualRangeKm / earthRadius;
       const destLatRad = Math.asin(
         Math.sin(latRad) * Math.cos(distRatio) +
           Math.cos(latRad) * Math.sin(distRatio) * Math.cos(angleRad)

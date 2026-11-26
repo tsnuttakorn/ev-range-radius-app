@@ -2,9 +2,21 @@
 // Flow-syntax entry point, so importing the real 'react-native' package (StationService imports
 // `Alert` from it) fails to parse when this suite runs in isolation. Stubbing it out here keeps
 // this suite self-contained instead of depending on which other suites happen to run alongside it.
-jest.mock('react-native', () => ({ Alert: { alert: jest.fn() } }));
+jest.mock('react-native', () => ({
+  Alert: { alert: jest.fn() },
+  Platform: { OS: 'ios' },
+  NativeModules: {},
+}));
 
-import { mergeStationSources, getCorridorStations } from '../StationService';
+import { NativeModules } from 'react-native';
+import {
+  mergeStationSources,
+  getCorridorStations,
+  getAppleMapsStations,
+  isLikelyEVChargerPlace,
+  mapOpenChargeMapStatus,
+  resetStationServiceMemoryCache,
+} from '../StationService';
 import { ChargingStation, getDistanceKm } from '../StationGenerator';
 import { MapCoordinates } from '../../types/ev';
 
@@ -183,5 +195,97 @@ describe('getCorridorStations', () => {
   it('returns no stations for an empty route', async () => {
     const stations = await getCorridorStations([]);
     expect(stations).toEqual([]);
+  });
+});
+
+describe('isLikelyEVChargerPlace', () => {
+  it('accepts real Thai EV charging networks and rejects plain hotels or town names', () => {
+    expect(isLikelyEVChargerPlace('PTT EV Station PluZ')).toBe(true);
+    expect(isLikelyEVChargerPlace('Elex by EGAT Charging Station')).toBe(true);
+    expect(isLikelyEVChargerPlace('ReverSharger Charging Station')).toBe(true);
+    expect(isLikelyEVChargerPlace('สถานีชาร์จ Evolt')).toBe(true);
+    expect(isLikelyEVChargerPlace('PEA VOLTA Nakhon Sawan')).toBe(true);
+    expect(isLikelyEVChargerPlace('Random Place', ['electric_vehicle_charging_station'])).toBe(true);
+
+    expect(isLikelyEVChargerPlace('Beverly Hill Park Hotel', ['lodging', 'establishment'])).toBe(false);
+    expect(isLikelyEVChargerPlace('Nakhon Sawan', ['locality', 'political'])).toBe(false);
+    expect(isLikelyEVChargerPlace('Bonito Chinos Hotel', ['lodging'])).toBe(false);
+  });
+});
+
+describe('mapOpenChargeMapStatus', () => {
+  it('maps Operational (50) & Partly Operational (75) as AVAILABLE, In Use (20) as OCCUPIED, and non-operational codes as MAINTENANCE', () => {
+    expect(mapOpenChargeMapStatus({ ID: 50, IsOperational: true })).toBe('AVAILABLE');
+    expect(mapOpenChargeMapStatus({ ID: 75, IsOperational: true })).toBe('AVAILABLE');
+    expect(mapOpenChargeMapStatus({ ID: 10, IsOperational: true })).toBe('AVAILABLE');
+    expect(mapOpenChargeMapStatus({ ID: 0, IsOperational: null })).toBe('AVAILABLE');
+
+    expect(mapOpenChargeMapStatus({ ID: 20, IsOperational: true })).toBe('OCCUPIED');
+
+    expect(mapOpenChargeMapStatus({ ID: 30, IsOperational: false })).toBe('MAINTENANCE');
+    expect(mapOpenChargeMapStatus({ ID: 100, IsOperational: false })).toBe('MAINTENANCE');
+    expect(mapOpenChargeMapStatus({ ID: 150, IsOperational: false })).toBe('MAINTENANCE');
+    expect(mapOpenChargeMapStatus({ ID: 200, IsOperational: false })).toBe('MAINTENANCE');
+    expect(mapOpenChargeMapStatus({ ID: 210, IsOperational: false })).toBe('MAINTENANCE');
+  });
+});
+
+describe('getAppleMapsStations (free on-device iOS MapKit source)', () => {
+  afterEach(() => {
+    delete (NativeModules as Record<string, unknown>).EVCarPlayBridge;
+    resetStationServiceMemoryCache();
+  });
+
+  it('merges Apple Maps .evCharger POIs and targeted preferred-provider searches while filtering out non-EV places', async () => {
+    const searchMock = jest.fn(async (_lat, _lng, _rad, query: string) => {
+      if (query === '__POI_EV__') {
+        return [
+          {
+            id: 'apple-12.56840-99.95770',
+            name: 'EV Station PluZ หัวหิน',
+            latitude: 12.5684,
+            longitude: 99.9577,
+            address: 'Phet Kasem Rd, Hua Hin',
+            isEVCategory: true,
+          },
+        ];
+      }
+      if (query === 'PTT EV Station PluZ') {
+        return [
+          {
+            id: 'apple-12.40000-99.95000',
+            name: 'PTT EV Station PluZ Pranburi 180kW',
+            latitude: 12.4,
+            longitude: 99.95,
+            isEVCategory: false,
+          },
+          {
+            id: 'apple-12.41000-99.96000',
+            name: 'Some Beach Resort Hotel',
+            latitude: 12.41,
+            longitude: 99.96,
+            isEVCategory: false,
+          },
+        ];
+      }
+      return [];
+    });
+
+    (NativeModules as Record<string, unknown>).EVCarPlayBridge = {
+      searchAppleMapsEVStations: searchMock,
+    };
+
+    resetStationServiceMemoryCache();
+    const stations = await getAppleMapsStations(
+      { latitude: 12.5684, longitude: 99.9577 },
+      50,
+      ['ptt-pluz']
+    );
+
+    expect(searchMock).toHaveBeenCalledTimes(3); // __POI_EV__, EV charging station, PTT EV Station PluZ
+    expect(stations).toHaveLength(2);
+    expect(stations.some((s) => s.name.includes('PluZ หัวหิน') && s.type === 'DC')).toBe(true);
+    expect(stations.some((s) => s.name.includes('Pranburi 180kW') && s.powerKW === 180)).toBe(true);
+    expect(stations.some((s) => s.name.includes('Resort Hotel'))).toBe(false);
   });
 });

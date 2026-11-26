@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { ComponentRef, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Modal,
@@ -28,6 +28,8 @@ export interface LocationSearchFieldProps {
   icon?: string;
   /** "large" for the primary destination search, "compact" for the secondary start row. */
   size?: 'large' | 'compact';
+  /** "floating" renders on map surfaceGlass; "inset" renders on sunken surface inside cards. */
+  variant?: 'floating' | 'inset';
   /** Extra hint text shown under the search box when there's nothing typed yet and no recent searches. */
   emptyHint?: string;
 }
@@ -52,6 +54,7 @@ export const LocationSearchField: React.FC<LocationSearchFieldProps> = ({
   theme: t,
   icon = 'search',
   size = 'compact',
+  variant = 'floating',
   emptyHint,
 }) => {
   const { recentSearches, addRecentSearch, removeRecentSearch, clearRecentSearches } = useEVStore(
@@ -70,7 +73,7 @@ export const LocationSearchField: React.FC<LocationSearchFieldProps> = ({
   const [searched, setSearched] = useState(false);
 
   const debounceRef = useRef<any>(null);
-  const inputRef = useRef<TextInput>(null);
+  const inputRef = useRef<ComponentRef<typeof TextInput>>(null);
 
   const openSearch = () => {
     setQuery(value);
@@ -126,6 +129,7 @@ export const LocationSearchField: React.FC<LocationSearchFieldProps> = ({
   };
 
   const isLarge = size === 'large';
+  const isInset = variant === 'inset';
   const showRecent = query.trim().length === 0 && recentSearches.length > 0;
 
   return (
@@ -133,31 +137,58 @@ export const LocationSearchField: React.FC<LocationSearchFieldProps> = ({
       <TouchableOpacity
         style={[
           styles.trigger,
-          isLarge ? styles.triggerLarge : styles.triggerCompact,
-          { backgroundColor: t.surfaceSunken, borderColor: t.borderSubtle },
+          isLarge ? styles.triggerLarge : isInset ? styles.triggerInset : styles.triggerFloatingPill,
+          { backgroundColor: isLarge || isInset ? t.surfaceSunken : t.surfaceGlass },
         ]}
         onPress={openSearch}
-        activeOpacity={0.7}
+        activeOpacity={0.75}
       >
-        <FontAwesome name={icon as any} size={isLarge ? 15 : 12} color={value ? t.brand : t.textTertiary} />
+        <View
+          style={[
+            styles.triggerIconBadge,
+            { backgroundColor: value ? t.brand : t.brandDim },
+          ]}
+        >
+          <FontAwesome
+            name={icon as any}
+            size={isLarge || !isInset ? 12.5 : 11}
+            color={value ? '#FFFFFF' : t.brand}
+          />
+        </View>
         <Text
           style={[
-            isLarge ? styles.triggerTextLarge : styles.triggerTextCompact,
-            { color: value ? t.textPrimary : t.textTertiary, marginLeft: isLarge ? 10 : 8 },
+            isLarge || !isInset ? styles.triggerTextLarge : styles.triggerTextCompact,
+            { color: value ? t.textPrimary : t.textSecondary, marginLeft: 10 },
           ]}
           numberOfLines={1}
         >
           {value || placeholder}
         </Text>
+        {!isLarge && !isInset && <View style={styles.triggerAccentDot} />}
       </TouchableOpacity>
 
-      <Modal visible={isOpen} animationType="slide" onRequestClose={closeSearch}>
-        <SafeAreaView style={[styles.screen, { backgroundColor: t.bg }]} edges={['top', 'bottom']}>
+      <Modal
+        visible={isOpen}
+        animationType="slide"
+        presentationStyle="pageSheet"
+        supportedOrientations={['portrait', 'landscape', 'landscape-left', 'landscape-right']}
+        onRequestClose={closeSearch}
+      >
+        <SafeAreaView style={[styles.screen, { backgroundColor: t.bg }]} edges={['top', 'bottom', 'left', 'right']}>
           <View style={[styles.searchHeader, { borderBottomColor: t.borderSubtle }]}>
-            <TouchableOpacity onPress={closeSearch} style={styles.backButton} hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}>
-              <FontAwesome name="arrow-left" size={16} color={t.textPrimary} />
-            </TouchableOpacity>
-            <View style={[styles.searchInputWrap, { backgroundColor: t.surfaceSunken, borderColor: t.borderSubtle }]}>
+            <View style={[styles.searchInputWrap, { backgroundColor: t.surfaceSunken }]}>
+              <View
+                style={[
+                  styles.modalIconBadge,
+                  { backgroundColor: query.length > 0 ? t.brand : t.brandDim },
+                ]}
+              >
+                <FontAwesome
+                  name="search"
+                  size={12}
+                  color={query.length > 0 ? '#FFFFFF' : t.brand}
+                />
+              </View>
               <TextInput
                 ref={inputRef}
                 style={[styles.searchInput, { color: t.textPrimary }]}
@@ -168,12 +199,17 @@ export const LocationSearchField: React.FC<LocationSearchFieldProps> = ({
                 onSubmitEditing={handleSubmit}
                 returnKeyType="search"
               />
-              {query.length > 0 && (
+              {query.length > 0 ? (
                 <TouchableOpacity onPress={() => handleChangeText('')} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
-                  <FontAwesome name="times-circle" size={15} color={t.textTertiary} />
+                  <FontAwesome name="times-circle" size={16} color={t.textTertiary} />
                 </TouchableOpacity>
+              ) : (
+                <View style={styles.triggerAccentDot} />
               )}
             </View>
+            <TouchableOpacity onPress={closeSearch} style={styles.backButton} hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}>
+              <Text style={[styles.cancelText, { color: t.info }]}>Cancel</Text>
+            </TouchableOpacity>
           </View>
 
           <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={styles.resultsScroll}>
@@ -257,17 +293,36 @@ const styles = StyleSheet.create({
   trigger: {
     flexDirection: 'row',
     alignItems: 'center',
-    borderWidth: 1,
   },
   triggerLarge: {
     borderRadius: radius.card,
-    paddingVertical: 14,
-    paddingHorizontal: 16,
+    paddingVertical: 12,
+    paddingHorizontal: 14,
   },
-  triggerCompact: {
+  triggerFloatingPill: {
+    borderRadius: radius.pill,
+    paddingVertical: 11,
+    paddingHorizontal: 14,
+  },
+  triggerInset: {
     borderRadius: radius.md,
-    paddingVertical: 9,
-    paddingHorizontal: 12,
+    paddingVertical: 8,
+    paddingHorizontal: 10,
+  },
+  triggerIconBadge: {
+    width: 24,
+    height: 24,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  triggerAccentDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 3.5,
+    backgroundColor: '#FF8ABF',
+    marginLeft: 8,
+    marginRight: 2,
   },
   triggerTextLarge: {
     fontSize: 14,
@@ -275,8 +330,8 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   triggerTextCompact: {
-    fontSize: 12,
-    fontWeight: '500',
+    fontSize: 13,
+    fontWeight: '600',
     flex: 1,
   },
   screen: {
@@ -292,17 +347,28 @@ const styles = StyleSheet.create({
     borderBottomWidth: 1,
   },
   backButton: {
-    padding: 4,
+    paddingVertical: 6,
+    paddingLeft: 4,
+  },
+  cancelText: {
+    fontSize: 15,
+    fontWeight: '600',
   },
   searchInputWrap: {
     flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
-    height: 42,
-    borderRadius: radius.md,
-    borderWidth: 1,
-    paddingHorizontal: 14,
-    gap: 8,
+    height: 48,
+    borderRadius: radius.pill,
+    paddingHorizontal: 12,
+    gap: 10,
+  },
+  modalIconBadge: {
+    width: 28,
+    height: 28,
+    borderRadius: 14,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   searchInput: {
     flex: 1,

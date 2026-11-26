@@ -1,24 +1,25 @@
 {
   "expo": {
-    "name": "EV Range & Radius App",
+    "name": "Kilow",
     "slug": "ev-range-radius-app",
     "version": "1.0.0",
-    "orientation": "portrait",
+    "orientation": "default",
     "userInterfaceStyle": "automatic",
     "icon": "./assets/icon.png",
-    "splash": {
-      "image": "./assets/splash-icon.png",
-      "backgroundColor": "#0B0F16",
-      "resizeMode": "contain"
-    },
     "ios": {
       "supportsTablet": true,
+      "bundleIdentifier": "com.nuttakornt.evrangeradiusapp",
       "icon": {
         "light": "./assets/icon-light.png",
         "dark": "./assets/icon.png"
       },
       "infoPlist": {
-        "NSLocationWhenInUseUsageDescription": "This app requires access to your location to display your EV's position on the map and calculate available driving ranges."
+        "NSLocationWhenInUseUsageDescription": "This app requires access to your location to display your EV's position on the map and calculate available driving ranges.",
+        "NSSupportsLiveActivities": true,
+        "LSApplicationQueriesSchemes": [
+          "comgooglemaps",
+          "waze"
+        ]
       }
     },
     "android": {
@@ -46,6 +47,25 @@
         "projectId": "5b4e24e8-e107-4c6f-a235-3942cc3e9c24"
       }
     },
-    "owner": "nuttakornt"
+    "owner": "nuttakornt",
+    "plugins": [
+      "expo-font",
+      [
+        "expo-splash-screen",
+        {
+          "image": "./assets/splash-icon.png",
+          "backgroundColor": "#FFFFFF",
+          "resizeMode": "contain"
+        }
+      ],
+      "expo-live-activity",
+      [
+        "./plugins/withCarPlay",
+        {
+          "appGroup": "group.com.nuttakornt.evrangeradiusapp",
+          "carPlayCategory": "ev-charging"
+        }
+      ]
+    ]
   }
 }

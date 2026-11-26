@@ -1,50 +1,73 @@
 /**
  * Standard for measuring EV range.
- * Different standards have different real-world accuracy levels:
- * - NEDC: New European Driving Cycle (Highly optimistic, usually requires ~30% discount)
- * - WLTP: Worldwide Harmonised Light Vehicles Test Procedure (More realistic, requires ~10-15% discount)
- * - EPA: Environmental Protection Agency (Most realistic/conservative standard)
+ * Different standards have different real-world accuracy levels in Thailand driving conditions:
+ * - EPA: Environmental Protection Agency (Most realistic/conservative, ~98% real-world mixed)
+ * - WLTP: Worldwide Harmonised Light Vehicles Test Procedure (~90% real-world mixed)
+ * - NEDC: New European Driving Cycle (Widely quoted in Thailand, ~80% real-world mixed)
+ * - CLTC: China Light-Duty Vehicle Test Cycle (Most optimistic, ~78% real-world mixed)
  * - CUSTOM: User-defined or dynamic calculation standard
  */
-export type RatingStandard = 'NEDC' | 'WLTP' | 'EPA' | 'CUSTOM';
+export type RatingStandard = 'NEDC' | 'WLTP' | 'EPA' | 'CLTC' | 'CUSTOM';
+
+export type BatteryChemistry = 'LFP' | 'NMC';
+
+export type VehicleBodyType =
+  | 'Hatchback'
+  | 'Sedan'
+  | 'SUV'
+  | 'Crossover'
+  | 'MPV'
+  | 'Pickup'
+  | 'Coupe';
 
 /**
  * Driving mode / usage profile — how the vehicle is actually being driven, distinct from
- * `RatingStandard` (which is *how the range was tested*). Affects both real-world efficiency and
- * the average speed assumed for time estimates:
- * - CITY: low speeds, frequent stops — regenerative braking recovers energy the official rating
- *   doesn't fully credit, so real-world range tends to beat it.
- * - MIXED: the baseline the official rating standards (WLTP/EPA/NEDC) already approximate roughly
- *   — applies no further range adjustment.
- * - HIGHWAY: sustained high speed — aerodynamic drag scales with the square of speed, so range
- *   drops noticeably below the rating despite there being no stop-and-go driving to blame it on.
+ * `RatingStandard` (which is *how the range was tested*). Affects both propulsion energy
+ * consumption (Wh/km) and the average speed assumed for time & HVAC-load estimates:
+ * - CITY: low speeds, frequent stops — low aerodynamic drag and regenerative braking reduce
+ *   propulsion Wh/km, though sustained cabin AC runs longer per km.
+ * - MIXED: Thailand intercity + suburban baseline.
+ * - HIGHWAY: sustained high speed (~110 km/h) — aerodynamic drag scales with speed squared,
+ *   raising propulsion energy noticeably per km.
  */
 export type DrivingMode = 'CITY' | 'MIXED' | 'HIGHWAY';
 
 /**
- * Pre-defined EV specifications stored in the database.
+ * Source of the road-network range boundary polygon currently drawn on the map.
+ * - ORS: Exact street-level isochrone from OpenRouteService
+ * - OSRM: Multi-bearing real-road distance probing via OSRM Table API
+ * - OFFLINE: Smooth circuity-adjusted fallback when offline or network timed out
+ */
+export type RangeBoundarySource = 'ORS' | 'OSRM' | 'OFFLINE';
+
+/**
+ * Pre-defined EV specifications stored in the Thailand EV catalog database.
  */
 export interface EVPresetModel {
   /** Unique identifier for the preset vehicle model */
   id: string;
-  /** Brand/Manufacturer (e.g., "Tesla", "BYD") */
+  /** Brand/Manufacturer (e.g., "BYD", "Tesla", "MG") */
   brand: string;
-  /** Vehicle model name (e.g., "Model Y", "Atto 3") */
+  /** Vehicle model name (e.g., "Atto 3", "Model Y") */
   model: string;
-  /** Specific variant/trim (e.g., "RWD", "Extended Range") */
+  /** Specific variant/trim (e.g., "Extended Range", "RWD") */
   variant: string;
-  /** Total battery capacity in Kilowatt-hours (kWh) */
+  /** Total nominal battery capacity in Kilowatt-hours (kWh) */
   batteryCapacityKWh: number;
-  /** Official range in kilometers as advertised by the manufacturer */
+  /** Official range in kilometers as advertised in Thailand */
   officialRangeKm: number;
   /** Testing standard used for officialRangeKm */
   ratingStandard: RatingStandard;
-  /** Ratio of usable battery capacity compared to nominal (default usually 0.90 - 0.95) */
+  /** Ratio of usable battery capacity compared to nominal (typically 0.92 - 0.97) */
   usableCapacityRatio: number;
   /** Vehicle's maximum DC fast-charging power in kW — actual charge speed is capped by this even at a faster station */
   maxDcChargeKW: number;
   /** Vehicle's maximum AC (onboard charger) power in kW */
   maxAcChargeKW: number;
+  /** Battery cell chemistry — informs charge-limit recommendations and taper curves */
+  batteryChemistry?: BatteryChemistry;
+  /** Body style for browsing & visual clarity */
+  bodyType?: VehicleBodyType;
 }
 
 /**
@@ -53,6 +76,8 @@ export interface EVPresetModel {
 export interface UserEVProfile {
   /** Unique profile identifier */
   id: string;
+  /** Optional brand name for catalog grouping / Tesla detection */
+  brand?: string;
   /** Custom name or model name of the vehicle */
   modelName: string;
   /** Configured battery capacity in kWh */
@@ -67,6 +92,12 @@ export interface UserEVProfile {
   maxDcChargeKW: number;
   /** Vehicle's maximum AC (onboard charger) power in kW */
   maxAcChargeKW: number;
+  /** Optional usable capacity ratio (defaults to 1.0 if omitted for backwards compatibility with custom profiles) */
+  usableCapacityRatio?: number;
+  /** Optional battery chemistry (LFP tolerates regular 100% charging; NMC prefers ~80%) */
+  batteryChemistry?: BatteryChemistry;
+  /** Optional body style — drives aerodynamic drag scaling at highway speed (Sedan vs SUV vs MPV/Pickup) */
+  bodyType?: VehicleBodyType;
 }
 
 /**
@@ -96,23 +127,22 @@ export interface RangeCalculationResult {
    * for the map's outer boundary polygon. */
   maxRangeKm: number;
   /** Best-case range in km at a full charge while still respecting the reserve buffer —
-   * (100% - targetReserveSoC) of the vehicle's total range. Unlike `maxRangeKm`, this *does*
-   * scale with the reserve buffer setting; unlike `safeRangeKm`, it's independent of the current
-   * battery level — a "what's the most I could plan for" figure rather than "what can I do right
-   * now." */
+   * (100% - targetReserveSoC) of the vehicle's total range. */
   maxBufferRangeKm: number;
   /** Calculated usable battery energy remaining in kWh (taking reserve into account) */
   usableBatteryKWh: number;
   /** Estimated efficiency rate under inputs in kWh per kilometer (kWh/km) */
   estimatedEfficiencyKWhPerKm: number;
+  /** Estimated energy consumption in Wh per kilometer (Wh/km), e.g. 162 Wh/km */
+  consumptionWhPerKm: number;
+  /** Range cost in km attributable to active climate control (0 when AC is off) */
+  hvacImpactKm: number;
 }
 
 /**
  * `RangeCalculationResult` plus a rough time budget for driving the safe range and recharging
  * back afterward — an at-a-glance estimate shown on the main panel, independent of any actual
- * planned trip/destination. Charging time assumes a representative DC fast charger running at
- * the vehicle's own max charge speed (a best-case "roughly" figure, since no real charger has
- * been chosen yet).
+ * planned trip/destination.
  */
 export interface RangeCalculationResultWithTime extends RangeCalculationResult {
   /** Estimated minutes to drive the full safe range at the reference cruising speed */

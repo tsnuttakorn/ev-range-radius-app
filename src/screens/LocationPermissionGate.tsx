@@ -3,26 +3,17 @@ import { View, Text, StyleSheet, TouchableOpacity, ActivityIndicator, Image, App
 import { FontAwesome } from '@expo/vector-icons';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import * as Location from 'expo-location';
-import { getTheme, radius, spacing, typography, elevation } from '../theme/tokens';
+import { getTheme, radius, spacing, elevation } from '../theme/tokens';
 import { useResolvedThemeMode } from '../theme/useResolvedThemeMode';
+import { useEVStore } from '../store/useEVStore';
+import { appTranslations } from '../i18n/translations';
 
 type GateStatus = 'checking' | 'undetermined' | 'requesting' | 'denied' | 'granted';
 
-/**
- * Blocks entry into the app until location permission is actually granted — the map, range
- * circles, and trip planner are all built around "where the car currently is", so running
- * without it isn't a degraded mode worth silently falling into; every screen behind this one
- * assumes a permission decision has already been made.
- *
- * Skips itself (renders `children` immediately) once the OS reports 'granted', so this only
- * costs returning users a screen on the very first launch — or on any later launch where
- * permission still isn't granted, since that's the one case this is meant to keep blocking.
- * A previously-denied user isn't asked again via the OS prompt (the OS won't re-show it), so
- * that state links out to Settings instead and re-checks automatically when the app regains
- * foreground (e.g. coming back from having changed it there).
- */
 export const LocationPermissionGate: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const themeMode = useResolvedThemeMode();
+  const language = useEVStore((s) => s.language);
+  const str = appTranslations[language].location;
   const t = getTheme(themeMode);
   const [status, setStatus] = useState<GateStatus>('checking');
 
@@ -31,8 +22,6 @@ export const LocationPermissionGate: React.FC<{ children: React.ReactNode }> = (
       const { status: current } = await Location.getForegroundPermissionsAsync();
       setStatus(current === 'granted' ? 'granted' : current === 'denied' ? 'denied' : 'undetermined');
     } catch {
-      // Treat an unreadable permission state the same as "not yet decided" rather than getting
-      // stuck on the loading spinner forever.
       setStatus('undetermined');
     }
   }, []);
@@ -41,9 +30,6 @@ export const LocationPermissionGate: React.FC<{ children: React.ReactNode }> = (
     checkStatus();
   }, [checkStatus]);
 
-  // Re-checks when the app returns to the foreground while sitting on the "denied" screen — the
-  // most common way permission actually changes from here is the user backgrounding the app to
-  // flip it on in Settings, then switching back; the OS gives no other signal for that.
   useEffect(() => {
     if (status !== 'denied') return;
     const subscription = AppState.addEventListener('change', (next) => {
@@ -73,47 +59,60 @@ export const LocationPermissionGate: React.FC<{ children: React.ReactNode }> = (
   return (
     <SafeAreaView style={[styles.container, { backgroundColor: t.bg }]}>
       <View style={styles.content}>
-        <Image source={require('../../assets/icon.png')} style={styles.icon} resizeMode="contain" />
+        <View style={[styles.iconFrame, { backgroundColor: t.surface }, elevation(themeMode, 'medium')]}>
+          <Image
+            source={
+              themeMode === 'light'
+                ? require('../../assets/icon-light.png')
+                : require('../../assets/icon.png')
+            }
+            style={styles.icon}
+            resizeMode="contain"
+          />
+        </View>
 
         {isChecking ? (
           <ActivityIndicator size="large" color={t.brand} style={{ marginTop: spacing.xxl }} />
         ) : (
-          <>
+          <View style={[styles.card, { backgroundColor: t.surface, borderColor: t.borderSubtle }, elevation(themeMode, 'soft')]}>
             <View style={[styles.badge, { backgroundColor: isDenied ? t.dangerDim : t.brandDim }]}>
-              <FontAwesome name="map-marker" size={28} color={isDenied ? t.danger : t.brand} />
+              <FontAwesome name="location-arrow" size={24} color={isDenied ? t.danger : t.brand} />
             </View>
 
             <Text style={[styles.title, { color: t.textPrimary }]}>
-              {isDenied ? 'Location Access Needed' : 'Find Chargers Near You'}
+              {isDenied ? str.deniedTitle : str.welcomeTitle}
             </Text>
             <Text style={[styles.description, { color: t.textSecondary }]}>
-              {isDenied
-                ? "Location was turned off for this app, and the map, range, and trip planner all depend on knowing where you're starting from. Enable it in Settings to continue."
-                : "EV Range & Radius needs your location to show your car's position on the map and calculate what's within reach — including how far you can safely go and where to charge along a route."}
+              {isDenied ? str.deniedBody : str.welcomeBody}
             </Text>
 
             <TouchableOpacity
-              style={[styles.primaryButton, { backgroundColor: t.brand }, isRequesting && styles.buttonDisabled]}
+              style={[
+                styles.primaryButton,
+                { backgroundColor: isDenied ? t.info : t.brand },
+                elevation(themeMode, 'soft'),
+                isRequesting && styles.buttonDisabled,
+              ]}
               onPress={isDenied ? () => Linking.openSettings() : handleRequest}
               disabled={isRequesting}
               activeOpacity={0.85}
             >
               {isRequesting ? (
-                <ActivityIndicator size="small" color="#04120f" />
+                <ActivityIndicator size="small" color="#ffffff" />
               ) : (
                 <>
-                  <FontAwesome name={isDenied ? 'external-link' : 'location-arrow'} size={14} color="#04120f" />
-                  <Text style={styles.primaryButtonText}>{isDenied ? 'Open Settings' : 'Enable Location'}</Text>
+                  <FontAwesome name={isDenied ? 'external-link' : 'location-arrow'} size={14} color="#ffffff" />
+                  <Text style={styles.primaryButtonText}>{isDenied ? str.openSettings : str.allowLocation}</Text>
                 </>
               )}
             </TouchableOpacity>
 
             {isDenied && (
               <TouchableOpacity style={styles.secondaryButton} onPress={checkStatus} activeOpacity={0.7}>
-                <Text style={[styles.secondaryButtonText, { color: t.textTertiary }]}>I've enabled it — check again</Text>
+                <Text style={[styles.secondaryButtonText, { color: t.info }]}>I&apos;ve enabled it — check again</Text>
               </TouchableOpacity>
             )}
-          </>
+          </View>
         )}
       </View>
     </SafeAreaView>
@@ -128,56 +127,69 @@ const styles = StyleSheet.create({
     flex: 1,
     alignItems: 'center',
     justifyContent: 'center',
-    paddingHorizontal: spacing.xxl,
+    paddingHorizontal: spacing.xl,
   },
-  icon: {
+  iconFrame: {
     width: 88,
     height: 88,
-    borderRadius: radius.xl,
+    borderRadius: 24,
+    overflow: 'hidden',
     marginBottom: spacing.xl,
   },
+  icon: {
+    width: '100%',
+    height: '100%',
+  },
+  card: {
+    width: '100%',
+    maxWidth: 380,
+    borderRadius: radius.panel,
+    borderWidth: 1,
+    padding: 24,
+    alignItems: 'center',
+  },
   badge: {
-    width: 64,
-    height: 64,
-    borderRadius: radius.pill,
+    width: 56,
+    height: 56,
+    borderRadius: 28,
     alignItems: 'center',
     justifyContent: 'center',
-    marginBottom: spacing.lg,
-  },
-  title: {
-    ...typography.display,
-    fontSize: 22,
-    textAlign: 'center',
     marginBottom: spacing.md,
   },
-  description: {
-    ...typography.body,
-    fontSize: 14,
-    lineHeight: 20,
+  title: {
+    fontSize: 22,
+    fontWeight: '700',
+    letterSpacing: -0.4,
     textAlign: 'center',
-    marginBottom: spacing.xxl,
+    marginBottom: spacing.sm,
+  },
+  description: {
+    fontSize: 14,
+    fontWeight: '500',
+    lineHeight: 21,
+    textAlign: 'center',
+    marginBottom: spacing.xl,
   },
   primaryButton: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     gap: spacing.sm,
-    paddingVertical: spacing.md,
+    paddingVertical: 14,
     paddingHorizontal: spacing.xxl,
     borderRadius: radius.pill,
-    minWidth: 220,
-    ...elevation(),
+    width: '100%',
   },
   buttonDisabled: {
     opacity: 0.7,
   },
   primaryButtonText: {
-    color: '#04120f',
+    color: '#ffffff',
     fontSize: 15,
     fontWeight: '700',
   },
   secondaryButton: {
-    marginTop: spacing.lg,
+    marginTop: spacing.md,
     paddingVertical: spacing.sm,
   },
   secondaryButtonText: {

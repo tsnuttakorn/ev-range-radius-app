@@ -7,3 +7,12 @@ web-build/
 # Local env — see .env.example for required keys
 .env
 .env.local
+
+# macOS & Native build caches
+.DS_Store
+ios/Pods/
+ios/build/
+ios/.xcode.env.local
+android/.gradle/
+android/app/build/
+android/build/

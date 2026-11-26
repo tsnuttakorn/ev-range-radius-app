@@ -354,7 +354,7 @@ describe('TripPlannerService.planSmartTrip', () => {
     expect(plan.finalArrivalSoC).toBeGreaterThanOrEqual(0);
   });
 
-  it('charges to the preferred limit when that alone is enough to finish the trip', async () => {
+  it('optimizes final-stop departure SoC to only what is needed (+ reserve & safety buffer) without overcharging to the limit', async () => {
     const origin: MapCoordinates = { latitude: 0, longitude: 0 };
     const destination: MapCoordinates = { latitude: 400 / 111, longitude: 0 };
     const midStation = makeStation({
@@ -371,7 +371,7 @@ describe('TripPlannerService.planSmartTrip', () => {
       vehicle,
       currentSoC: 90,
       targetReserveSoC: 15,
-      preferredMaxChargeSoC: 90, // comfortably above what the remaining ~200km leg needs
+      preferredMaxChargeSoC: 90, // well above what the remaining ~200km leg needs
       airConActive: false,
       fetchRoute: makeFetchRoute(),
       fetchStations: async (center) => {
@@ -380,8 +380,12 @@ describe('TripPlannerService.planSmartTrip', () => {
       },
     });
 
-    expect(plan.stops[0].departureSoC).toBeCloseTo(90, 0);
+    expect(plan.reachable).toBe(true);
+    // Remaining ~200 km out of 409.5 km effective range ≈ 48.8% + 15% reserve + 5% safety buffer ≈ 68.8%
+    expect(plan.stops[0].departureSoC).toBeGreaterThan(65);
+    expect(plan.stops[0].departureSoC).toBeLessThan(80);
     expect(plan.stops[0].exceededPreferredLimit).toBe(false);
+    expect(plan.finalArrivalSoC).toBeGreaterThanOrEqual(15);
   });
 
   it('charges past the preferred limit when the remaining leg genuinely requires it', async () => {
@@ -528,45 +532,267 @@ describe('TripPlannerService.planSmartTrip', () => {
     expect(stop.chargeTimeMinutes).toBeCloseTo(cappedAtVehicleMax, 1);
   });
 
-  it('picks whichever reachable DC charger is closest to the destination regardless of reported live status', async () => {
-    // Live status (occupied/maintenance) is self-reported and often stale, so it should never
-    // exclude or outweigh a station that's otherwise the better routing choice.
-    const occupiedButCloser = makeStation({
+  it('picks a substantially farther-ahead on-route DC charger even when reported occupied (stale status does not override major route progress)', async () => {
+    const origin: MapCoordinates = { latitude: 0, longitude: 0 };
+    const destination: MapCoordinates = { latitude: 400 / 111, longitude: 0 };
+    const occupiedFarAhead = makeStation({
       id: 'occupied-close',
       name: 'Occupied Charger',
-      latitude: 13.8,
-      longitude: 100.55,
+      latitude: 240 / 111,
+      longitude: 0,
       type: 'DC',
       powerKW: 150,
       status: 'OCCUPIED',
     });
-    const availableFurther = makeStation({
+    const availableEarlier = makeStation({
       id: 'available-further',
       name: 'Available Charger',
-      latitude: 13.78,
-      longitude: 100.53,
+      latitude: 170 / 111,
+      longitude: 0,
       type: 'DC',
       powerKW: 150,
       status: 'AVAILABLE',
     });
 
-    const fetchRoute = makeFetchRoute();
     const plan = await TripPlannerService.planSmartTrip({
-      origin: ORIGIN,
-      destination: DESTINATION_FAR,
+      origin,
+      destination,
       vehicle,
-      currentSoC: 50,
+      currentSoC: 80,
       targetReserveSoC: 15,
       airConActive: false,
-      fetchRoute,
+      fetchRoute: makeFetchRoute(),
       fetchStations: async (center) => {
-        occupiedButCloser.distanceKm = straightDistanceKm(center, occupiedButCloser);
-        availableFurther.distanceKm = straightDistanceKm(center, availableFurther);
-        return [occupiedButCloser, availableFurther];
+        occupiedFarAhead.distanceKm = straightDistanceKm(center, occupiedFarAhead);
+        availableEarlier.distanceKm = straightDistanceKm(center, availableEarlier);
+        return [occupiedFarAhead, availableEarlier];
       },
     });
 
     expect(plan.stops[0]?.station.id).toBe('occupied-close');
+  });
+
+  it('prefers a faster high-power DC hub on-route over a slightly farther slow DC charger', async () => {
+    const origin: MapCoordinates = { latitude: 0, longitude: 0 };
+    const destination: MapCoordinates = { latitude: 400 / 111, longitude: 0 };
+    const fastHub = makeStation({
+      id: 'fast-150kw',
+      name: 'Fast 150kW Hub',
+      latitude: 200 / 111,
+      longitude: 0,
+      type: 'DC',
+      powerKW: 150,
+      status: 'AVAILABLE',
+    });
+    const slowCharger = makeStation({
+      id: 'slow-50kw',
+      name: 'Slow 50kW DC',
+      latitude: 210 / 111,
+      longitude: 0,
+      type: 'DC',
+      powerKW: 50,
+      status: 'AVAILABLE',
+    });
+
+    const plan = await TripPlannerService.planSmartTrip({
+      origin,
+      destination,
+      vehicle,
+      currentSoC: 85,
+      targetReserveSoC: 15,
+      airConActive: false,
+      fetchRoute: makeFetchRoute(),
+      fetchStations: async () => [fastHub, slowCharger],
+    });
+
+    expect(plan.reachable).toBe(true);
+    expect(plan.stops[0]?.station.id).toBe('fast-150kw');
+  });
+
+  it('penalizes a far off-route detour in favor of an on-highway DC charger', async () => {
+    const origin: MapCoordinates = { latitude: 0, longitude: 0 };
+    const destination: MapCoordinates = { latitude: 400 / 111, longitude: 0 };
+    const onHighway = makeStation({
+      id: 'on-highway',
+      name: 'Highway Hub',
+      latitude: 200 / 111,
+      longitude: 0,
+      type: 'DC',
+      powerKW: 120,
+      status: 'AVAILABLE',
+    });
+    const farOffRoute = makeStation({
+      id: 'far-off-route',
+      name: 'Detour Hub',
+      latitude: 212 / 111,
+      longitude: 20 / 111, // ~20km off highway (~40km round trip detour!)
+      type: 'DC',
+      powerKW: 150,
+      status: 'AVAILABLE',
+    });
+
+    const plan = await TripPlannerService.planSmartTrip({
+      origin,
+      destination,
+      vehicle,
+      currentSoC: 85,
+      targetReserveSoC: 15,
+      airConActive: false,
+      fetchRoute: makeFetchRoute(),
+      fetchStations: async () => [onHighway, farOffRoute],
+    });
+
+    expect(plan.reachable).toBe(true);
+    expect(plan.stops[0]?.station.id).toBe('on-highway');
+    expect(plan.stops[0]?.detourKm).toBe(0);
+  });
+
+  it('falls back to probing earlier along the corridor when the 78%-range window has no chargers', async () => {
+    const origin: MapCoordinates = { latitude: 0, longitude: 0 };
+    const destination: MapCoordinates = { latitude: 360 / 111, longitude: 0 };
+    // Sitting at 120km — well before the 78% probe (~224km) with a 50km radius,
+    // so only a multi-window corridor search will discover it!
+    const earlyHub = makeStation({
+      id: 'early-hub',
+      name: 'Early Highway Hub',
+      latitude: 120 / 111,
+      longitude: 0,
+      type: 'DC',
+      powerKW: 150,
+      status: 'AVAILABLE',
+    });
+
+    const plan = await TripPlannerService.planSmartTrip({
+      origin,
+      destination,
+      vehicle,
+      currentSoC: 85,
+      targetReserveSoC: 15,
+      airConActive: false,
+      fetchRoute: makeFetchRoute(),
+      fetchStations: async (center, radiusKm) => {
+        const d = straightDistanceKm(center, earlyHub);
+        return d <= radiusKm ? [{ ...earlyHub, distanceKm: d }] : [];
+      },
+    });
+
+    expect(plan.reachable).toBe(true);
+    expect(plan.stops[0]?.station.id).toBe('early-hub');
+  });
+
+  it('prioritizes a same-lane (left-hand side in Thailand) roadside charger over an opposite-lane (U-turn) charger', async () => {
+    const origin: MapCoordinates = { latitude: 0, longitude: 0 };
+    const destination: MapCoordinates = { latitude: 400 / 111, longitude: 0 }; // Due North
+
+    // Left of northbound travel = negative longitude (~120m west of highway) -> Same lane in Thailand!
+    const sameLaneLeft = makeStation({
+      id: 'same-lane-left',
+      name: 'PTT PluZ Outbound (Left)',
+      latitude: 195 / 111,
+      longitude: -0.12 / 111,
+      type: 'DC',
+      powerKW: 120,
+      status: 'AVAILABLE',
+    });
+
+    // Right of northbound travel = positive longitude (~120m east of highway) -> Opposite side (needs U-turn!)
+    const oppositeLaneRight = makeStation({
+      id: 'opposite-lane-right',
+      name: 'Highway Hub Inbound (Right)',
+      latitude: 215 / 111, // Even 20 km further ahead, requires U-turn across divided highway
+      longitude: 0.12 / 111,
+      type: 'DC',
+      powerKW: 150,
+      status: 'AVAILABLE',
+    });
+
+    const plan = await TripPlannerService.planSmartTrip({
+      origin,
+      destination,
+      vehicle,
+      currentSoC: 85,
+      targetReserveSoC: 15,
+      airConActive: false,
+      fetchRoute: makeFetchRoute(),
+      fetchStations: async () => [sameLaneLeft, oppositeLaneRight],
+    });
+
+    expect(plan.reachable).toBe(true);
+    expect(plan.stops[0]?.station.id).toBe('same-lane-left');
+    expect(plan.stops[0]?.roadSide).toBe('LEFT');
+    expect(plan.stops[0]?.isSameLane).toBe(true);
+    expect(plan.stops[0]?.isDeepSoi).toBe(false);
+  });
+
+  it('strongly avoids deep-soi stations (> 1.5 km off highway) when a main-highway roadside station is reachable', async () => {
+    const origin: MapCoordinates = { latitude: 0, longitude: 0 };
+    const destination: MapCoordinates = { latitude: 400 / 111, longitude: 0 };
+
+    const highwayRoadside = makeStation({
+      id: 'highway-roadside',
+      name: 'PEA VOLTA Highway',
+      latitude: 185 / 111,
+      longitude: -0.08 / 111, // ~80m off highway on left lane
+      type: 'DC',
+      powerKW: 120,
+      status: 'AVAILABLE',
+    });
+
+    const deepSoiCharger = makeStation({
+      id: 'deep-soi',
+      name: 'Deep Soi Community Mall Charger',
+      latitude: 210 / 111,
+      longitude: -2.8 / 111, // 2.8 km deep into a side soi!
+      type: 'DC',
+      powerKW: 180,
+      status: 'AVAILABLE',
+    });
+
+    const plan = await TripPlannerService.planSmartTrip({
+      origin,
+      destination,
+      vehicle,
+      currentSoC: 85,
+      targetReserveSoC: 15,
+      airConActive: false,
+      fetchRoute: makeFetchRoute(),
+      fetchStations: async () => [highwayRoadside, deepSoiCharger],
+    });
+
+    expect(plan.reachable).toBe(true);
+    expect(plan.stops[0]?.station.id).toBe('highway-roadside');
+    expect(plan.stops[0]?.isDeepSoi).toBe(false);
+  });
+
+  it('falls back to a deep-soi or opposite-side charger when no same-lane roadside option exists', async () => {
+    const origin: MapCoordinates = { latitude: 0, longitude: 0 };
+    const destination: MapCoordinates = { latitude: 400 / 111, longitude: 0 };
+
+    const onlyOppositeDeep = makeStation({
+      id: 'only-option',
+      name: 'Town Center Charger',
+      latitude: 200 / 111,
+      longitude: 2.2 / 111, // 2.2 km off highway on right side
+      type: 'DC',
+      powerKW: 120,
+      status: 'AVAILABLE',
+    });
+
+    const plan = await TripPlannerService.planSmartTrip({
+      origin,
+      destination,
+      vehicle,
+      currentSoC: 85,
+      targetReserveSoC: 15,
+      airConActive: false,
+      fetchRoute: makeFetchRoute(),
+      fetchStations: async () => [onlyOppositeDeep],
+    });
+
+    expect(plan.reachable).toBe(true);
+    expect(plan.stops[0]?.station.id).toBe('only-option');
+    expect(plan.stops[0]?.isSameLane).toBe(false);
+    expect(plan.stops[0]?.isDeepSoi).toBe(true);
   });
 
   it('recalculates reachability by driving mode — same trip needs a stop in Highway but not in City', async () => {
@@ -613,6 +839,236 @@ describe('TripPlannerService.planSmartTrip', () => {
     expect(planHighway.directRoute).toBe(false);
     expect(planHighway.stops).toHaveLength(1);
     expect(planHighway.stops[0].station.id).toBe('mid-dc');
+  });
+
+  it('does not insert an unnecessary early left-lane stop when a farther charger finishes the trip in 1 stop', async () => {
+    const origin: MapCoordinates = { latitude: 0, longitude: 0 };
+    const destination: MapCoordinates = { latitude: 430 / 111, longitude: 0 }; // 430 km north
+    // Early left-lane roadside charger just 45 km from origin — picking it leaves 385 km (forces 2 stops!)
+    const earlyLeftCharger = makeStation({
+      id: 'early-45km-left',
+      name: 'Early Roadside PTT',
+      latitude: 45 / 111,
+      longitude: -0.05 / 111,
+      type: 'DC',
+      powerKW: 120,
+    });
+    // Highway charger at 210 km (even 800m off-centerline on opposite side) — finishes in 1 single stop!
+    const idealMidCharger = makeStation({
+      id: 'ideal-210km',
+      name: 'Midway Highway Hub',
+      latitude: 210 / 111,
+      longitude: 0.8 / 111,
+      type: 'DC',
+      powerKW: 120,
+    });
+
+    const plan = await TripPlannerService.planSmartTrip({
+      origin,
+      destination,
+      vehicle,
+      currentSoC: 80,
+      targetReserveSoC: 15,
+      preferredMaxChargeSoC: 80,
+      airConActive: false,
+      fetchRoute: makeFetchRoute(),
+      fetchStations: async () => [earlyLeftCharger, idealMidCharger],
+    });
+
+    expect(plan.reachable).toBe(true);
+    expect(plan.stops).toHaveLength(1);
+    expect(plan.stops[0].station.id).toBe('ideal-210km');
+  });
+
+  it('minimizes total stops on a 700 km highway trip instead of stopping every 50 km', async () => {
+    const origin: MapCoordinates = { latitude: 0, longitude: 0 };
+    const destination: MapCoordinates = { latitude: 700 / 111, longitude: 0 };
+
+    // Dense highway chargers every 50 km, with early ones slightly closer to centerline
+    const stations: ChargingStation[] = [];
+    for (let km = 50; km <= 650; km += 50) {
+      stations.push(
+        makeStation({
+          id: `dc-${km}km`,
+          name: `Highway DC ${km}km`,
+          latitude: km / 111,
+          longitude: km % 100 === 50 ? -0.05 / 111 : 0.75 / 111,
+          type: 'DC',
+          powerKW: 120,
+        })
+      );
+    }
+
+    const plan = await TripPlannerService.planSmartTrip({
+      origin,
+      destination,
+      vehicle, // ~405 km mixed effective range -> ~243 km per 80->20% leg -> 700 km needs 2-3 stops max!
+      currentSoC: 80,
+      targetReserveSoC: 20,
+      preferredMaxChargeSoC: 80,
+      airConActive: false,
+      fetchRoute: makeFetchRoute(),
+      fetchStations: async () => stations,
+    });
+
+    expect(plan.reachable).toBe(true);
+    expect(plan.stops.length).toBeLessThanOrEqual(3);
+    expect(plan.stops.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('refines multi-stop leg geometry via fetchWaypointsRoute when provided', async () => {
+    const origin: MapCoordinates = { latitude: 0, longitude: 0 };
+    const destination: MapCoordinates = { latitude: 400 / 111, longitude: 0 };
+    const midStation = makeStation({
+      id: 'mid-dc',
+      latitude: 200 / 111,
+      longitude: 0.01,
+      type: 'DC',
+      powerKW: 150,
+    });
+
+    const mockWaypointsRoute = jest.fn().mockResolvedValue({
+      totalDistanceKm: 404,
+      legs: [
+        {
+          distanceKm: 202,
+          coordinates: [origin, { latitude: 100 / 111, longitude: 0.005 }, { latitude: midStation.latitude, longitude: midStation.longitude }],
+        },
+        {
+          distanceKm: 202,
+          coordinates: [{ latitude: midStation.latitude, longitude: midStation.longitude }, { latitude: 300 / 111, longitude: 0.005 }, destination],
+        },
+      ],
+    });
+
+    const plan = await TripPlannerService.planSmartTrip({
+      origin,
+      destination,
+      vehicle,
+      currentSoC: 85,
+      targetReserveSoC: 15,
+      airConActive: false,
+      fetchRoute: makeFetchRoute(),
+      fetchWaypointsRoute: mockWaypointsRoute,
+      fetchStations: async () => [midStation],
+    });
+
+    expect(plan.reachable).toBe(true);
+    expect(mockWaypointsRoute).toHaveBeenCalledTimes(1);
+    expect(plan.legs[0].coordinates).toHaveLength(3);
+    expect(plan.legs[1].coordinates).toHaveLength(3);
+    expect(plan.totalDistanceKm).toBe(404);
+  });
+
+  it('prefers a charger matching preferredProviders within the same stop-count band without causing extra stops', async () => {
+    const origin: MapCoordinates = { latitude: 0, longitude: 0 };
+    const destination: MapCoordinates = { latitude: 400 / 111, longitude: 0 };
+    const nonPreferred = makeStation({
+      id: 'mg-210km',
+      name: 'MG Super Charge',
+      latitude: 210 / 111,
+      longitude: -0.05 / 111,
+      type: 'DC',
+      powerKW: 120,
+    });
+    const preferredPtt = makeStation({
+      id: 'ptt-190km',
+      name: 'PTT EV Station PluZ',
+      latitude: 190 / 111,
+      longitude: -0.05 / 111,
+      type: 'DC',
+      powerKW: 120,
+    });
+
+    const plan = await TripPlannerService.planSmartTrip({
+      origin,
+      destination,
+      vehicle,
+      currentSoC: 85,
+      targetReserveSoC: 15,
+      airConActive: false,
+      preferredProviders: ['ptt-pluz'],
+      fetchRoute: makeFetchRoute(),
+      fetchStations: async () => [nonPreferred, preferredPtt],
+    });
+
+    expect(plan.reachable).toBe(true);
+    expect(plan.stops).toHaveLength(1);
+    expect(plan.stops[0].station.id).toBe('ptt-190km');
+    expect(plan.stops[0].isPreferredProvider).toBe(true);
+    expect(plan.stops[0].providerLabel).toBe('PTT PluZ');
+  });
+
+  it('never adds an extra charging stop just to satisfy preferredProviders when a single non-preferred stop finishes directly', async () => {
+    const origin: MapCoordinates = { latitude: 0, longitude: 0 };
+    const destination: MapCoordinates = { latitude: 430 / 111, longitude: 0 };
+    // Early preferred station at 45 km forces 2 stops!
+    const earlyPtt = makeStation({
+      id: 'ptt-45km',
+      name: 'PTT EV Station PluZ Early',
+      latitude: 45 / 111,
+      longitude: -0.05 / 111,
+      type: 'DC',
+      powerKW: 120,
+    });
+    // Non-preferred station at 210 km finishes in 1 single stop!
+    const midOther = makeStation({
+      id: 'elex-210km',
+      name: 'EleX by EGAT Midway',
+      latitude: 210 / 111,
+      longitude: -0.05 / 111,
+      type: 'DC',
+      powerKW: 120,
+    });
+
+    const plan = await TripPlannerService.planSmartTrip({
+      origin,
+      destination,
+      vehicle,
+      currentSoC: 80,
+      targetReserveSoC: 15,
+      preferredMaxChargeSoC: 80,
+      airConActive: false,
+      preferredProviders: ['ptt-pluz'],
+      strictPreferredProviders: false,
+      fetchRoute: makeFetchRoute(),
+      fetchStations: async () => [earlyPtt, midOther],
+    });
+
+    expect(plan.reachable).toBe(true);
+    expect(plan.stops).toHaveLength(1);
+    expect(plan.stops[0].station.id).toBe('elex-210km');
+    expect(plan.stops[0].isPreferredProvider).toBe(false);
+  });
+
+  it('gracefully falls back to non-preferred chargers in strictPreferredProviders mode when no preferred charger is reachable', async () => {
+    const origin: MapCoordinates = { latitude: 0, longitude: 0 };
+    const destination: MapCoordinates = { latitude: 400 / 111, longitude: 0 };
+    const onlyPea = makeStation({
+      id: 'pea-200km',
+      name: 'PEA VOLTA Highway',
+      latitude: 200 / 111,
+      longitude: 0,
+      type: 'DC',
+      powerKW: 120,
+    });
+
+    const plan = await TripPlannerService.planSmartTrip({
+      origin,
+      destination,
+      vehicle,
+      currentSoC: 85,
+      targetReserveSoC: 15,
+      airConActive: false,
+      preferredProviders: ['ptt-pluz'],
+      strictPreferredProviders: true,
+      fetchRoute: makeFetchRoute(),
+      fetchStations: async () => [onlyPea],
+    });
+
+    expect(plan.reachable).toBe(true);
+    expect(plan.stops).toHaveLength(1);
+    expect(plan.stops[0].station.id).toBe('pea-200km');
   });
 });
 
@@ -872,5 +1328,398 @@ describe('TripPlannerService.planSmartTrip alternative routes', () => {
     expect(plan.stops[0].station.id).toBe('primary-dc');
     expect(plan.alternative).toBeDefined();
     expect(plan.alternative!.stops[0]?.station.id).toBe('only-ac');
+  });
+
+  it('never selects a MAINTENANCE station for either the primary or backup plan, even if closer, faster, and preferred', async () => {
+    const origin: MapCoordinates = { latitude: 0, longitude: 0 };
+    const destination: MapCoordinates = { latitude: 400 / 111, longitude: 0 };
+
+    const brokenPreferred = makeStation({
+      id: 'broken-ptt',
+      name: 'PTT EV Station PluZ 180kW',
+      operator: 'PTT EV Station PluZ',
+      latitude: 270 / 111,
+      longitude: 0,
+      type: 'DC',
+      powerKW: 180,
+      status: 'MAINTENANCE',
+    });
+    const workingBackup = makeStation({
+      id: 'working-elex',
+      name: 'EleX by EGAT 120kW',
+      operator: 'EleX by EGAT',
+      latitude: 240 / 111,
+      longitude: 0,
+      type: 'DC',
+      powerKW: 120,
+      status: 'AVAILABLE',
+    });
+
+    const plan = await TripPlannerService.planSmartTrip({
+      origin,
+      destination,
+      vehicle,
+      currentSoC: 90,
+      targetReserveSoC: 15,
+      airConActive: false,
+      preferredProviders: ['ptt-pluz'],
+      strictPreferredProviders: true,
+      fetchRoute: makeFetchRoute(),
+      fetchStations: async (center) => {
+        brokenPreferred.distanceKm = straightDistanceKm(center, brokenPreferred);
+        workingBackup.distanceKm = straightDistanceKm(center, workingBackup);
+        return [brokenPreferred, workingBackup];
+      },
+    });
+
+    expect(plan.reachable).toBe(true);
+    expect(plan.stops.map((s) => s.station.id)).toEqual(['working-elex']);
+    expect(plan.stops.every((s) => s.station.status !== 'MAINTENANCE')).toBe(true);
+    // The broken station must NOT appear as the alternative/backup stop either!
+    expect(plan.alternative?.stops.some((s) => s.station.id === 'broken-ptt') ?? false).toBe(false);
+  });
+
+  it('marks the trip unreachable instead of routing the driver to a MAINTENANCE-only charger', async () => {
+    const origin: MapCoordinates = { latitude: 0, longitude: 0 };
+    const destination: MapCoordinates = { latitude: 400 / 111, longitude: 0 };
+
+    const onlyBroken = makeStation({
+      id: 'only-broken',
+      latitude: 250 / 111,
+      longitude: 0,
+      type: 'DC',
+      powerKW: 150,
+      status: 'MAINTENANCE',
+    });
+
+    const plan = await TripPlannerService.planSmartTrip({
+      origin,
+      destination,
+      vehicle,
+      currentSoC: 90,
+      targetReserveSoC: 15,
+      airConActive: false,
+      fetchRoute: makeFetchRoute(),
+      fetchStations: async (center) => {
+        onlyBroken.distanceKm = straightDistanceKm(center, onlyBroken);
+        return [onlyBroken];
+      },
+    });
+
+    expect(plan.reachable).toBe(false);
+    expect(plan.stops).toHaveLength(0);
+  });
+
+  it('places stops close to the target reserve buffer (20%) instead of stopping early at 45-60% SoC on a 1-stop trip', async () => {
+    const origin: MapCoordinates = { latitude: 0, longitude: 0 };
+    const destination: MapCoordinates = { latitude: 420 / 111, longitude: 0 };
+    // Vehicle effective range = 400 km (100% -> 20% reserve = 320 km safe range)
+    // Early preferred same-lane charger at 170 km -> arrives at ~57.5% SoC (way too early!)
+    const earlyPreferred = makeStation({
+      id: 'early-57pct',
+      name: 'PTT EV Station PluZ Early',
+      operator: 'PTT EV Station PluZ',
+      latitude: 170 / 111,
+      longitude: -0.05 / 111,
+      type: 'DC',
+      powerKW: 180,
+      status: 'AVAILABLE',
+    });
+    // Mid charger at 220 km -> arrives at ~45% SoC (still too early!)
+    const midCharger = makeStation({
+      id: 'mid-45pct',
+      name: 'PTT EV Station PluZ Mid',
+      operator: 'PTT EV Station PluZ',
+      latitude: 220 / 111,
+      longitude: -0.05 / 111,
+      type: 'DC',
+      powerKW: 150,
+      status: 'AVAILABLE',
+    });
+    // Near-reserve charger at 295 km -> arrives at ~26.3% SoC (right near the 20% reserve buffer!)
+    const nearReserve = makeStation({
+      id: 'near-reserve-26pct',
+      name: 'EleX by EGAT Near Reserve',
+      operator: 'EleX by EGAT',
+      latitude: 295 / 111,
+      longitude: -0.05 / 111,
+      type: 'DC',
+      powerKW: 120,
+      status: 'AVAILABLE',
+    });
+
+    const plan = await TripPlannerService.planSmartTrip({
+      origin,
+      destination,
+      vehicle,
+      currentSoC: 100,
+      targetReserveSoC: 20,
+      preferredMaxChargeSoC: 80,
+      airConActive: false,
+      preferredProviders: ['ptt-pluz'],
+      fetchRoute: makeFetchRoute(),
+      fetchStations: async (center) => {
+        return [earlyPreferred, midCharger, nearReserve].map((s) => ({
+          ...s,
+          distanceKm: straightDistanceKm(center, s),
+        }));
+      },
+    });
+
+    expect(plan.reachable).toBe(true);
+    expect(plan.stops).toHaveLength(1);
+    expect(plan.stops[0].station.id).toBe('near-reserve-26pct');
+    expect(plan.stops[0].arrivalSoC).toBeGreaterThanOrEqual(20);
+    expect(plan.stops[0].arrivalSoC).toBeLessThanOrEqual(32);
+    // Final arrival includes a comfortable +10% buffer above reserve (~30% when reserve = 20%)
+    expect(plan.finalArrivalSoC).toBeGreaterThanOrEqual(28);
+  });
+
+  it('never picks a 47% early preferred left-lane charger when an opposite-lane charger exists near the 20% reserve buffer', async () => {
+    const origin: MapCoordinates = { latitude: 0, longitude: 0 };
+    const destination: MapCoordinates = { latitude: 430 / 111, longitude: 0 };
+
+    // 212 km -> arrives at ~47% SoC (same-lane + preferred provider + 180 kW!)
+    const early47 = makeStation({
+      id: 'early-47-preferred-left',
+      name: 'PTT EV Station PluZ 180kW',
+      operator: 'PTT EV Station PluZ',
+      latitude: 212 / 111,
+      longitude: -0.05 / 111,
+      type: 'DC',
+      powerKW: 180,
+      status: 'AVAILABLE',
+    });
+    // 295 km -> arrives at ~26% SoC (even though opposite lane & non-preferred 120 kW)
+    const near26 = makeStation({
+      id: 'near-26-opposite',
+      name: 'PEA VOLTA Highway 120kW',
+      operator: 'PEA VOLTA',
+      latitude: 295 / 111,
+      longitude: 0.08 / 111,
+      type: 'DC',
+      powerKW: 120,
+      status: 'AVAILABLE',
+    });
+
+    const plan = await TripPlannerService.planSmartTrip({
+      origin,
+      destination,
+      vehicle,
+      currentSoC: 100,
+      targetReserveSoC: 20,
+      preferredMaxChargeSoC: 80,
+      airConActive: false,
+      preferredProviders: ['ptt-pluz'],
+      fetchRoute: makeFetchRoute(),
+      fetchStations: async (center) =>
+        [early47, near26].map((s) => ({ ...s, distanceKm: straightDistanceKm(center, s) })),
+    });
+
+    expect(plan.reachable).toBe(true);
+    expect(plan.stops).toHaveLength(1);
+    expect(plan.stops[0].station.id).toBe('near-26-opposite');
+    expect(plan.stops[0].arrivalSoC).toBeLessThanOrEqual(30);
+    expect(plan.stops[0].departureSoC).toBeLessThanOrEqual(80);
+    expect(plan.finalArrivalSoC).toBeGreaterThanOrEqual(28);
+  });
+
+  it('keeps arrival SoC near the 20% reserve buffer across every leg of a long multi-stop highway trip', async () => {
+    const origin: MapCoordinates = { latitude: 0, longitude: 0 };
+    const destination: MapCoordinates = { latitude: 760 / 111, longitude: 0 };
+
+    // Dense highway chargers every 40 km along the entire 760 km corridor
+    const stations: ChargingStation[] = [];
+    for (let km = 40; km <= 720; km += 40) {
+      stations.push(
+        makeStation({
+          id: `hwy-${km}`,
+          name: `Highway DC ${km}km`,
+          latitude: km / 111,
+          longitude: -0.05 / 111,
+          type: 'DC',
+          powerKW: 120,
+          status: 'AVAILABLE',
+        })
+      );
+    }
+
+    const plan = await TripPlannerService.planSmartTrip({
+      origin,
+      destination,
+      vehicle,
+      currentSoC: 100,
+      targetReserveSoC: 20,
+      preferredMaxChargeSoC: 80,
+      airConActive: false,
+      fetchRoute: makeFetchRoute(),
+      fetchStations: async (center, radiusKm) =>
+        stations
+          .map((s) => ({ ...s, distanceKm: straightDistanceKm(center, s) }))
+          .filter((s) => s.distanceKm <= radiusKm),
+    });
+
+    expect(plan.reachable).toBe(true);
+    expect(plan.stops.length).toBeLessThanOrEqual(3);
+    for (const stop of plan.stops) {
+      // Never suggest charging early at 40-60% SoC when chargers exist near the 20% reserve!
+      expect(stop.arrivalSoC).toBeGreaterThanOrEqual(20);
+      expect(stop.arrivalSoC).toBeLessThanOrEqual(35);
+    }
+  });
+
+  it('always prioritizes a same-lane charger over an opposite-side (U-turn) charger on the primary route, even if the opposite-side charger is a preferred provider and faster', async () => {
+    const origin: MapCoordinates = { latitude: 0, longitude: 0 };
+    const destination: MapCoordinates = { latitude: 430 / 111, longitude: 0 };
+
+    // Same-lane (left of northbound route) non-preferred 120 kW at 275 km (~31% SoC)
+    const sameLaneNonPreferred = makeStation({
+      id: 'same-lane-elex',
+      name: 'EleX by EGAT Outbound',
+      operator: 'EleX by EGAT',
+      latitude: 275 / 111,
+      longitude: -0.06 / 111,
+      type: 'DC',
+      powerKW: 120,
+      status: 'AVAILABLE',
+    });
+
+    // Opposite-side (right of northbound route -> U-turn!) preferred 180 kW at 295 km (~26% SoC)
+    const oppositePreferred = makeStation({
+      id: 'opposite-ptt-uturn',
+      name: 'PTT EV Station PluZ Inbound',
+      operator: 'PTT EV Station PluZ',
+      latitude: 295 / 111,
+      longitude: 0.08 / 111,
+      type: 'DC',
+      powerKW: 180,
+      status: 'AVAILABLE',
+    });
+
+    const plan = await TripPlannerService.planSmartTrip({
+      origin,
+      destination,
+      vehicle,
+      currentSoC: 100,
+      targetReserveSoC: 20,
+      preferredMaxChargeSoC: 80,
+      airConActive: false,
+      preferredProviders: ['ptt-pluz'],
+      strictPreferredProviders: false,
+      fetchRoute: makeFetchRoute(),
+      fetchStations: async (center) =>
+        [sameLaneNonPreferred, oppositePreferred].map((s) => ({
+          ...s,
+          distanceKm: straightDistanceKm(center, s),
+        })),
+    });
+
+    expect(plan.reachable).toBe(true);
+    expect(plan.stops).toHaveLength(1);
+    // Primary stop MUST be the same-lane charger (no U-turn!)
+    expect(plan.stops[0].station.id).toBe('same-lane-elex');
+    expect(plan.stops[0].isSameLane).toBe(true);
+    // Opposite-side charger is cleanly offered as the Alternative / Backup option instead!
+    expect(plan.alternative?.stops[0]?.station.id).toBe('opposite-ptt-uturn');
+  });
+
+  it('chooses a preferred provider inside the reserve buffer range over a non-preferred charger even if the non-preferred one is closer to reserve or faster', async () => {
+    const origin: MapCoordinates = { latitude: 0, longitude: 0 };
+    const destination: MapCoordinates = { latitude: 430 / 111, longitude: 0 };
+
+    // Preferred PTT PluZ inside the buffer range (~35% SoC when reserve = 20%, <= 38% buffer band)
+    const preferredInBuffer = makeStation({
+      id: 'ptt-in-buffer-35pct',
+      name: 'PTT EV Station PluZ Highway',
+      operator: 'PTT EV Station PluZ',
+      latitude: 265 / 111,
+      longitude: -0.05 / 111,
+      type: 'DC',
+      powerKW: 120,
+      status: 'AVAILABLE',
+    });
+
+    // Non-preferred faster 180kW charger slightly closer to 20% reserve (~25% SoC)
+    const nonPreferredNearer = makeStation({
+      id: 'mg-nearer-25pct',
+      name: 'MG Super Charge 180kW',
+      operator: 'MG Super Charge',
+      latitude: 305 / 111,
+      longitude: -0.05 / 111,
+      type: 'DC',
+      powerKW: 180,
+      status: 'AVAILABLE',
+    });
+
+    const plan = await TripPlannerService.planSmartTrip({
+      origin,
+      destination,
+      vehicle,
+      currentSoC: 100,
+      targetReserveSoC: 20,
+      preferredMaxChargeSoC: 80,
+      airConActive: false,
+      preferredProviders: ['ptt-pluz'],
+      strictPreferredProviders: false,
+      fetchRoute: makeFetchRoute(),
+      fetchStations: async (center) =>
+        [preferredInBuffer, nonPreferredNearer].map((s) => ({
+          ...s,
+          distanceKm: straightDistanceKm(center, s),
+        })),
+    });
+
+    expect(plan.reachable).toBe(true);
+    expect(plan.stops).toHaveLength(1);
+    expect(plan.stops[0].station.id).toBe('ptt-in-buffer-35pct');
+    expect(plan.stops[0].isPreferredProvider).toBe(true);
+  });
+
+  it('uses real Google/OSRM road durations when provided and keeps drive + charge === totalTripTimeMinutes exact', async () => {
+    const origin: MapCoordinates = { latitude: 0, longitude: 0 };
+    const destination: MapCoordinates = { latitude: 430 / 111, longitude: 0 };
+    const stop = makeStation({
+      id: 'ptt-real-dur',
+      name: 'PTT PluZ Highway',
+      latitude: 270 / 111,
+      longitude: -0.05 / 111,
+      type: 'DC',
+      powerKW: 120,
+      status: 'AVAILABLE',
+    });
+
+    const plan = await TripPlannerService.planSmartTrip({
+      origin,
+      destination,
+      vehicle,
+      currentSoC: 100,
+      targetReserveSoC: 20,
+      preferredMaxChargeSoC: 80,
+      airConActive: false,
+      fetchRoute: async (from, to) => ({
+        coordinates: [from, to],
+        distanceKm: 430,
+        durationMinutes: 372, // Real road duration (6h 12m, e.g. mountain + traffic)
+      }),
+      fetchWaypointsRoute: async (_orig, _dest, waypoints) => ({
+        legs: [
+          { coordinates: [origin, waypoints[0]], distanceKm: 272, durationMinutes: 231.4 },
+          { coordinates: [waypoints[0], destination], distanceKm: 162, durationMinutes: 148.6 },
+        ],
+        totalDistanceKm: 434,
+        totalDurationMinutes: 380,
+      }),
+      fetchStations: async (center) => [
+        { ...stop, distanceKm: straightDistanceKm(center, stop) },
+      ],
+    });
+
+    expect(plan.reachable).toBe(true);
+    expect(plan.legs[0].driveTimeMinutes).toBe(231);
+    expect(plan.legs[1].driveTimeMinutes).toBe(149);
+    expect(plan.totalDriveTimeMinutes).toBe(231 + 149); // Exact sum of displayed legs = 380 min (not flat 80 km/h!)
+    const summedStopCharge = plan.stops.reduce((s, st) => s + Math.round(st.chargeTimeMinutes), 0);
+    expect(plan.totalChargeTimeMinutes).toBe(summedStopCharge);
+    expect(plan.totalTripTimeMinutes).toBe(plan.totalDriveTimeMinutes + plan.totalChargeTimeMinutes);
   });
 });
