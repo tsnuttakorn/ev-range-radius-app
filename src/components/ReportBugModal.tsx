@@ -7,8 +7,6 @@ import {
   TouchableOpacity,
   StyleSheet,
   ScrollView,
-  Share,
-  Linking,
   Alert,
   ActivityIndicator,
   Platform,
@@ -101,62 +99,11 @@ export const ReportBugModal: React.FC<ReportBugModalProps> = ({ visible, onClose
       Alert.alert(
         language === 'th' ? 'ส่งไม่สำเร็จ' : 'Send Failed',
         language === 'th'
-          ? `ไม่สามารถส่งตรงได้ (${err?.message || 'Network error'}) สามารถกดปุ่ม Share / Copy ด้านล่างแทนได้ครับ`
-          : `Could not send directly (${err?.message || 'Network error'}). You can use Share / Copy below.`
+          ? 'ไม่สามารถส่งข้อมูลได้ในขณะนี้ กรุณาลองใหม่อีกครั้งครับ'
+          : 'Could not send feedback right now. Please try again.'
       );
     } finally {
       setIsSending(false);
-    }
-  };
-
-  const buildReportBody = () => {
-    const catLabel = CATEGORIES.find((c) => c.id === category)?.label ?? category;
-    const weatherText = weatherSnapshot
-      ? `${weatherSnapshot.temperatureC}°C (${weatherSnapshot.conditionLabel}, x${weatherSnapshot.rangeMultiplier})`
-      : 'Standard';
-    return [
-      `Kapy v1.0.0-beta.2 Feedback (${catLabel})`,
-      `Platform: ${Platform.OS} ${Platform.Version}`,
-      `Vehicle: ${activeVehicle.brand} ${activeVehicle.modelName} (${activeVehicle.batteryCapacityKWh} kWh)`,
-      `Telemetry: SoC ${currentSoC}% · Mode ${drivingMode} · Weather ${weatherText}`,
-      ``,
-      `Details:`,
-      details.trim() || '(No details entered)',
-    ].join('\n');
-  };
-
-  const handleShareReport = async () => {
-    if (!details.trim()) {
-      Alert.alert('Add details', 'Please briefly describe the issue or feedback before sending.');
-      return;
-    }
-    try {
-      await Share.share({
-        title: 'Kapy Beta Feedback',
-        message: buildReportBody(),
-      });
-      setDetails('');
-      onClose();
-    } catch {
-      // ignore cancelled share
-    }
-  };
-
-  const handleEmailReport = async () => {
-    if (!details.trim()) {
-      Alert.alert('Add details', 'Please briefly describe the issue or feedback before sending.');
-      return;
-    }
-    const catLabel = CATEGORIES.find((c) => c.id === category)?.label ?? category;
-    const url = `mailto:?subject=${encodeURIComponent(`[Kapy Beta] ${catLabel}`)}&body=${encodeURIComponent(
-      buildReportBody()
-    )}`;
-    try {
-      await Linking.openURL(url);
-      setDetails('');
-      onClose();
-    } catch {
-      Alert.alert('Email unavailable', 'Use "Share / Copy Report" to send via LINE or Notes.');
     }
   };
 
@@ -249,27 +196,9 @@ export const ReportBugModal: React.FC<ReportBugModalProps> = ({ visible, onClose
                   ? 'กำลังส่ง...'
                   : 'Sending...'
                 : language === 'th'
-                ? 'ส่งรายงานทันที (Telegram)'
-                : 'Send Feedback Now'}
+                ? 'ส่งฟีดแบ็ก'
+                : 'Send Feedback'}
             </Text>
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            onPress={handleShareReport}
-            activeOpacity={0.85}
-            style={[styles.secondaryBtn, { backgroundColor: t.surfaceRaised, borderColor: t.borderSubtle }]}
-          >
-            <FontAwesome name="share-square-o" size={15} color={t.textPrimary} />
-            <Text style={[styles.secondaryBtnText, { color: t.textPrimary }]}>{str.shareCopy}</Text>
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            onPress={handleEmailReport}
-            activeOpacity={0.85}
-            style={[styles.secondaryBtn, { backgroundColor: t.surfaceRaised, borderColor: t.borderSubtle }]}
-          >
-            <FontAwesome name="envelope-o" size={14} color={t.textPrimary} />
-            <Text style={[styles.secondaryBtnText, { color: t.textPrimary }]}>{str.sendEmail}</Text>
           </TouchableOpacity>
         </ScrollView>
       </SafeAreaView>
