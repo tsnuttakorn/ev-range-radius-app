@@ -10,6 +10,7 @@ import {
   Share,
   Linking,
   Alert,
+  ActivityIndicator,
   Platform,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -44,6 +45,69 @@ export const ReportBugModal: React.FC<ReportBugModalProps> = ({ visible, onClose
 
   const [category, setCategory] = useState<(typeof CATEGORIES)[number]['id']>('bug');
   const [details, setDetails] = useState('');
+  const [isSending, setIsSending] = useState(false);
+
+  const platformTag =
+    Platform.OS === 'ios'
+      ? `iOS App (iOS ${Platform.Version})`
+      : Platform.OS === 'android'
+      ? `Android App (Android ${Platform.Version})`
+      : `${Platform.OS} App`;
+
+  const FEEDBACK_API_URL =
+    process.env.EXPO_PUBLIC_FEEDBACK_API_URL || 'http://34.55.102.134:8080/api/feedback';
+
+  const handleSendToTelegram = async () => {
+    if (!details.trim()) {
+      Alert.alert(
+        language === 'th' ? 'กรุณากรอกรายละเอียด' : 'Add details',
+        language === 'th'
+          ? 'กรุณาอธิบายปัญหาหรือข้อเสนอแนะสั้นๆ ก่อนกดส่งครับ'
+          : 'Please briefly describe the issue or feedback before sending.'
+      );
+      return;
+    }
+    if (isSending) return;
+    setIsSending(true);
+    const catLabel = CATEGORIES.find((c) => c.id === category)?.label ?? category;
+    const weatherText = weatherSnapshot
+      ? `${weatherSnapshot.temperatureC}°C (${weatherSnapshot.conditionLabel}, x${weatherSnapshot.rangeMultiplier})`
+      : 'Standard';
+    try {
+      const res = await fetch(FEEDBACK_API_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          version: 'v1.0.0-beta.2',
+          category: catLabel,
+          platform: platformTag,
+          evModel: `${activeVehicle.brand} ${activeVehicle.modelName} (${activeVehicle.batteryCapacityKWh} kWh)`,
+          details: `${details.trim()}\n\n[Telemetry] SoC ${currentSoC}% · Mode ${drivingMode} · Weather ${weatherText}`,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+      Alert.alert(
+        language === 'th' ? 'ส่งรายงานเรียบร้อย' : 'Feedback Sent',
+        language === 'th'
+          ? `ส่งข้อมูล (${platformTag}) ไปยังทีมพัฒนาเรียบร้อยแล้ว ขอบคุณครับ!`
+          : `Your feedback (${platformTag}) has been sent. Thank you!`
+      );
+      setDetails('');
+      onClose();
+    } catch (err: any) {
+      Alert.alert(
+        language === 'th' ? 'ส่งไม่สำเร็จ' : 'Send Failed',
+        language === 'th'
+          ? `ไม่สามารถส่งตรงได้ (${err?.message || 'Network error'}) สามารถกดปุ่ม Share / Copy ด้านล่างแทนได้ครับ`
+          : `Could not send directly (${err?.message || 'Network error'}). You can use Share / Copy below.`
+      );
+    } finally {
+      setIsSending(false);
+    }
+  };
 
   const buildReportBody = () => {
     const catLabel = CATEGORIES.find((c) => c.id === category)?.label ?? category;
@@ -163,18 +227,40 @@ export const ReportBugModal: React.FC<ReportBugModalProps> = ({ visible, onClose
           <View style={[styles.diagCard, { backgroundColor: t.surfaceRaised, borderColor: t.borderSubtle }]}>
             <Text style={[styles.diagTitle, { color: t.textSecondary }]}>{str.diagnostics}</Text>
             <Text style={[styles.diagText, { color: t.textTertiary }]}>
-              {activeVehicle.brand} {activeVehicle.modelName} · {currentSoC}% SoC · {drivingMode}
+              {platformTag} · {activeVehicle.brand} {activeVehicle.modelName} · {currentSoC}% SoC · {drivingMode}
               {weatherSnapshot ? ` · ${weatherSnapshot.temperatureC}°C ${weatherSnapshot.conditionLabel}` : ''}
             </Text>
           </View>
 
           <TouchableOpacity
+            onPress={handleSendToTelegram}
+            disabled={isSending}
+            activeOpacity={0.85}
+            style={[styles.primaryBtn, { backgroundColor: t.brand, opacity: isSending ? 0.7 : 1 }]}
+          >
+            {isSending ? (
+              <ActivityIndicator size="small" color="#FFFFFF" />
+            ) : (
+              <FontAwesome name="paper-plane" size={14} color="#FFFFFF" />
+            )}
+            <Text style={styles.primaryBtnText}>
+              {isSending
+                ? language === 'th'
+                  ? 'กำลังส่ง...'
+                  : 'Sending...'
+                : language === 'th'
+                ? 'ส่งรายงานทันที (Telegram)'
+                : 'Send Feedback Now'}
+            </Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity
             onPress={handleShareReport}
             activeOpacity={0.85}
-            style={[styles.primaryBtn, { backgroundColor: t.brand }]}
+            style={[styles.secondaryBtn, { backgroundColor: t.surfaceRaised, borderColor: t.borderSubtle }]}
           >
-            <FontAwesome name="share-square-o" size={15} color="#FFFFFF" />
-            <Text style={styles.primaryBtnText}>{str.shareCopy}</Text>
+            <FontAwesome name="share-square-o" size={15} color={t.textPrimary} />
+            <Text style={[styles.secondaryBtnText, { color: t.textPrimary }]}>{str.shareCopy}</Text>
           </TouchableOpacity>
 
           <TouchableOpacity
