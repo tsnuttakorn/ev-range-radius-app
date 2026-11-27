@@ -437,8 +437,8 @@ const OVERPASS_ENDPOINTS = [
   'https://overpass.kumi.systems/api/interpreter',
 ];
 // Keep Overpass radius compact so public Overpass instances respond reliably without timing out
-const OVERPASS_MAX_RADIUS_KM = 60;
-const OVERPASS_TIMEOUT_MS = 10000;
+const OVERPASS_MAX_RADIUS_KM = 45;
+const OVERPASS_TIMEOUT_MS = 4000;
 
 /**
  * Fetches EV charging points tagged in OpenStreetMap via the keyless Overpass API.
@@ -452,7 +452,7 @@ export async function getOverpassStations(
   const radiusMeters = Math.round(radiusKm * 1000);
   const around = `around:${radiusMeters},${center.latitude},${center.longitude}`;
   const query =
-    `[out:json][timeout:10];` +
+    `[out:json][timeout:4];` +
     `(nwr["amenity"="charging_station"](${around});` +
     `nwr["amenity"="fuel"]["fuel:electricity"="yes"](${around}););` +
     `out center;`;
@@ -466,6 +466,7 @@ export async function getOverpassStations(
         `${endpoint}?data=${encodeURIComponent(query)}`,
         {
           headers: {
+            Accept: 'application/json',
             'User-Agent': 'KilowEVApp/1.0.0 (https://github.com/tsnuttakorn/ev-range-radius-app)',
           },
         },

@@ -8,7 +8,7 @@ import { useShallow } from 'zustand/react/shallow';
 import { MapCoordinates } from '../types/ev';
 import { RangeCalculator } from '../utils/RangeCalculator';
 import { generateMockStations, ChargingStation, getDistanceKm, haversineDistanceKm, withinRadiusOf } from '../utils/StationGenerator';
-import { getAllRealStations, getAppleMapsStations, getRealStations, getGooglePlacesStations, getOverpassStations, getCorridorStations, mergeStationSources } from '../utils/StationService';
+import { getAllRealStations, getAppleMapsStations, getRealStations, getGooglePlacesStations, getCorridorStations, mergeStationSources } from '../utils/StationService';
 import { matchStationProvider } from '../constants/chargingProviders';
 import {
   selectVisibleMapStations,
@@ -78,12 +78,11 @@ export interface IMapRef {
   panTo: (coords: MapCoordinates) => void;
 }
 
-// Wide enough to cover an entire country the size of Thailand (~1,650km at its longest) in one
-// fetch, so the trip planner has visibility into chargers along the whole route, not just near
-// wherever the vehicle currently sits.
-const COUNTRY_SEARCH_RADIUS_KM = 1600;
-// Raised now that stations are merged from two independent sources (Open Charge Map + OSM/Overpass).
-const COUNTRY_MAX_RESULTS = 500;
+// Regional radius large enough for intercity trip planning without fetching multi-MB cross-country payloads.
+const COUNTRY_SEARCH_RADIUS_KM = 350;
+const FAST_LOCAL_RADIUS_KM = 50;
+const FAST_LOCAL_MAX_RESULTS = 60;
+const COUNTRY_MAX_RESULTS = 150;
 
 interface StationMarkerProps {
   station: ChargingStation;
@@ -598,7 +597,31 @@ export const EVMapAdapter = forwardRef<IMapRef, IMapProviderProps>(({
       const mockFallback = generateMockStations(queryCenter, mockFallbackRadiusKm);
 
       try {
-        const fetched = await getAllRealStations(queryCenter, COUNTRY_SEARCH_RADIUS_KM, mockFallback, COUNTRY_MAX_RESULTS);
+        // Fast local-first fetch (50 km) so nearby chargers appear within < 1s on Android & iOS,
+        // then widen to regional radius in the background if still on this viewport.
+        const fastLocal = await getAllRealStations(
+          queryCenter,
+          FAST_LOCAL_RADIUS_KM,
+          mockFallback,
+          FAST_LOCAL_MAX_RESULTS
+        );
+        if (cancelled) return;
+        setCountryStations((prev) =>
+          capStationsAroundCenter(
+            mergeStationSources(prev, fastLocal, MAX_STORED_STATIONS),
+            queryCenter,
+            MAX_STORED_STATIONS,
+            pinnedStationIdsRef.current
+          )
+        );
+        setCountryStationsLoaded(true);
+
+        const fetched = await getAllRealStations(
+          queryCenter,
+          COUNTRY_SEARCH_RADIUS_KM,
+          fastLocal.length > 0 ? fastLocal : mockFallback,
+          COUNTRY_MAX_RESULTS
+        );
         if (cancelled) return;
         setCountryStations((prev) =>
           capStationsAroundCenter(
@@ -743,10 +766,6 @@ export const EVMapAdapter = forwardRef<IMapRef, IMapProviderProps>(({
           ]);
           let hopDiscovered = mergeStationSources(appleHop, ocmHop, appleHop.length + ocmHop.length);
           hopDiscovered = mergeStationSources(hopDiscovered, googleHop, hopDiscovered.length + googleHop.length);
-          if (hopDiscovered.length < 2) {
-            const osmHop = await getOverpassStations(searchCenter, Math.min(radiusKm, 45));
-            hopDiscovered = mergeStationSources(hopDiscovered, osmHop, hopDiscovered.length + osmHop.length);
-          }
           if (hopDiscovered.length > 0) {
             newGoogleStations.push(...hopDiscovered);
             sessionStations = mergeStationSources(
