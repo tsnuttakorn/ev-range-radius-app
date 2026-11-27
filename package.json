@@ -6,6 +6,8 @@
     "build:tsc": "tsc --noEmit",
     "test": "jest",
     "android": "expo run:android",
+    "android:upload-apk": "bash scripts/upload-apk-gdrive.sh",
+    "android:release-apk": "npx --yes eas-cli build -p android --profile preview --non-interactive && bash scripts/upload-apk-gdrive.sh",
     "ios": "expo run:ios"
   },
   "dependencies": {

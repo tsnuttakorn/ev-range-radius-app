@@ -1,12 +1,14 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
   LayoutAnimation,
+  Modal,
   PanResponder,
   Platform,
   ScrollView,
   StyleSheet,
   Switch,
   Text,
+  TextInput,
   TouchableOpacity,
   UIManager,
   View,
@@ -77,6 +79,8 @@ export const RangeControlPanel: React.FC<IRangeControlPanelProps> = ({
     weatherSnapshot,
     routeElevation,
     language,
+    customConsumptionWhPerKm,
+    setCustomConsumptionWhPerKm,
   } = useEVStore(
     useShallow((state) => ({
       activeVehicle: state.activeVehicle,
@@ -100,6 +104,8 @@ export const RangeControlPanel: React.FC<IRangeControlPanelProps> = ({
       weatherSnapshot: state.weatherSnapshot,
       routeElevation: state.routeElevation,
       language: state.language,
+      customConsumptionWhPerKm: state.customConsumptionWhPerKm,
+      setCustomConsumptionWhPerKm: state.setCustomConsumptionWhPerKm,
     }))
   );
   const str = appTranslations[language].range;
@@ -120,6 +126,65 @@ export const RangeControlPanel: React.FC<IRangeControlPanelProps> = ({
   const [localSoC, setLocalSoC] = useState(currentSoC);
   const [localReserve, setLocalReserve] = useState(targetReserveSoC);
   const [localLimit, setLocalLimit] = useState(preferredMaxChargeSoC);
+  const [consumptionModalVisible, setConsumptionModalVisible] = useState(false);
+  const [consumptionUnit, setConsumptionUnit] = useState<'kwh100' | 'whkm' | 'kmkwh'>('kwh100');
+  const [consumptionInput, setConsumptionInput] = useState('');
+  const [consumptionError, setConsumptionError] = useState('');
+
+  const isTh = language === 'th';
+
+  const openConsumptionModal = () => {
+    const baseWh = customConsumptionWhPerKm ?? (consumptionWhPerKm > 0 ? consumptionWhPerKm : 165);
+    if (consumptionUnit === 'kwh100') {
+      setConsumptionInput((baseWh / 10).toFixed(1));
+    } else if (consumptionUnit === 'kmkwh') {
+      setConsumptionInput((1000 / baseWh).toFixed(1));
+    } else {
+      setConsumptionInput(String(Math.round(baseWh)));
+    }
+    setConsumptionError('');
+    setConsumptionModalVisible(true);
+  };
+
+  const switchConsumptionUnit = (nextUnit: 'kwh100' | 'whkm' | 'kmkwh') => {
+    const currentParsed = parseFloat(consumptionInput);
+    let currentWh = customConsumptionWhPerKm ?? (consumptionWhPerKm > 0 ? consumptionWhPerKm : 165);
+    if (Number.isFinite(currentParsed) && currentParsed > 0) {
+      if (consumptionUnit === 'kwh100') currentWh = currentParsed * 10;
+      else if (consumptionUnit === 'kmkwh') currentWh = 1000 / currentParsed;
+      else currentWh = currentParsed;
+    }
+    setConsumptionUnit(nextUnit);
+    if (nextUnit === 'kwh100') setConsumptionInput((currentWh / 10).toFixed(1));
+    else if (nextUnit === 'kmkwh') setConsumptionInput((1000 / currentWh).toFixed(1));
+    else setConsumptionInput(String(Math.round(currentWh)));
+    setConsumptionError('');
+  };
+
+  const applyCustomConsumption = () => {
+    const val = parseFloat(consumptionInput);
+    if (!Number.isFinite(val) || val <= 0) {
+      setConsumptionError(isTh ? 'กรุณากรอกตัวเลขที่มากกว่า 0' : 'Please enter a positive number.');
+      return;
+    }
+    const whPerKm =
+      consumptionUnit === 'kwh100'
+        ? val * 10
+        : consumptionUnit === 'kmkwh'
+        ? 1000 / val
+        : val;
+
+    if (whPerKm < 80 || whPerKm > 350) {
+      setConsumptionError(
+        isTh
+          ? 'ค่าควรอยู่ระหว่าง 8.0–35.0 kWh/100km (80–350 Wh/km)'
+          : 'Value should be between 80–350 Wh/km (8.0–35.0 kWh/100km).'
+      );
+      return;
+    }
+    setCustomConsumptionWhPerKm(whPerKm);
+    setConsumptionModalVisible(false);
+  };
 
   React.useEffect(() => {
     setLocalSoC(currentSoC);
@@ -375,9 +440,28 @@ export const RangeControlPanel: React.FC<IRangeControlPanelProps> = ({
               </Text>
             </View>
             {consumptionWhPerKm > 0 && (
-              <Text style={[styles.whPerKmText, { color: 'rgba(255,255,255,0.80)' }]}>
-                {consumptionWhPerKm} Wh/km
-              </Text>
+              <TouchableOpacity
+                onPress={openConsumptionModal}
+                activeOpacity={0.75}
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 4,
+                  paddingHorizontal: 7,
+                  paddingVertical: 2,
+                  borderRadius: 999,
+                  backgroundColor:
+                    customConsumptionWhPerKm !== null
+                      ? 'rgba(255, 138, 191, 0.24)'
+                      : 'rgba(255, 255, 255, 0.14)',
+                }}
+              >
+                <Text style={[styles.whPerKmText, { color: 'rgba(255,255,255,0.92)' }]}>
+                  {customConsumptionWhPerKm !== null ? 'Custom · ' : ''}
+                  {consumptionWhPerKm} Wh/km
+                </Text>
+                <FontAwesome name="pencil" size={9.5} color="rgba(255,255,255,0.85)" />
+              </TouchableOpacity>
             )}
           </View>
         </View>
@@ -769,6 +853,153 @@ export const RangeControlPanel: React.FC<IRangeControlPanelProps> = ({
         </View>
       )}
       </ScrollView>
+
+      <Modal
+        visible={consumptionModalVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setConsumptionModalVisible(false)}
+      >
+        <View
+          style={{
+            flex: 1,
+            backgroundColor: 'rgba(0,0,0,0.52)',
+            justifyContent: 'center',
+            padding: 20,
+          }}
+        >
+          <View
+            style={{
+              backgroundColor: t.surface,
+              borderRadius: radius.xl,
+              padding: 18,
+              borderWidth: 1,
+              borderColor: t.border,
+            }}
+          >
+            <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+              <Text style={{ fontSize: 16, fontWeight: '800', color: t.textPrimary }}>
+                {isTh ? 'กำหนดอัตราสิ้นเปลืองเอง' : 'Custom Energy Consumption'}
+              </Text>
+              <TouchableOpacity onPress={() => setConsumptionModalVisible(false)} style={{ padding: 4 }}>
+                <FontAwesome name="close" size={16} color={t.textSecondary} />
+              </TouchableOpacity>
+            </View>
+
+            <Text style={{ fontSize: 12.5, lineHeight: 18, color: t.textSecondary, marginBottom: 12 }}>
+              {isTh
+                ? 'กรอกอัตราสิ้นเปลืองจริงจากหน้าปัดรถ (เช่น 16.5 kWh/100km หรือ 165 Wh/km) เพื่อให้วงกลมระยะทางตรงกับสไตล์การขับของคุณ กด "Auto" เพื่อกลับไปใช้ค่าคำนวณตามโหมดและสภาพอากาศ'
+                : 'Enter real-world consumption from your car’s trip computer (e.g. 16.5 kWh/100km or 165 Wh/km) to match your driving style. Tap "Auto" to return to mode & weather calculation.'}
+            </Text>
+
+            <View style={{ flexDirection: 'row', gap: 6, marginBottom: 12 }}>
+              {(
+                [
+                  { id: 'kwh100', label: 'kWh/100km' },
+                  { id: 'whkm', label: 'Wh/km' },
+                  { id: 'kmkwh', label: 'km/kWh' },
+                ] as const
+              ).map((u) => {
+                const active = consumptionUnit === u.id;
+                return (
+                  <TouchableOpacity
+                    key={u.id}
+                    onPress={() => switchConsumptionUnit(u.id)}
+                    style={{
+                      flex: 1,
+                      paddingVertical: 8,
+                      borderRadius: radius.md,
+                      alignItems: 'center',
+                      backgroundColor: active ? t.brand : t.surfaceRaised,
+                      borderWidth: 1,
+                      borderColor: active ? t.brand : t.borderSubtle,
+                    }}
+                  >
+                    <Text
+                      style={{
+                        fontSize: 12,
+                        fontWeight: '700',
+                        color: active ? '#FFFFFF' : t.textSecondary,
+                      }}
+                    >
+                      {u.label}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
+
+            <TextInput
+              value={consumptionInput}
+              onChangeText={(txt) => {
+                setConsumptionInput(txt);
+                setConsumptionError('');
+              }}
+              keyboardType="decimal-pad"
+              placeholder={consumptionUnit === 'kwh100' ? '16.5' : consumptionUnit === 'kmkwh' ? '6.1' : '165'}
+              placeholderTextColor={t.textTertiary}
+              style={{
+                backgroundColor: t.surfaceRaised,
+                borderWidth: 1,
+                borderColor: consumptionError ? t.danger : t.borderSubtle,
+                borderRadius: radius.md,
+                paddingHorizontal: 14,
+                paddingVertical: 11,
+                fontSize: 18,
+                fontWeight: '800',
+                color: t.textPrimary,
+                marginBottom: 8,
+              }}
+            />
+
+            {consumptionError ? (
+              <Text style={{ fontSize: 12, color: t.danger, marginBottom: 10 }}>{consumptionError}</Text>
+            ) : (
+              <Text style={{ fontSize: 11.5, color: t.textTertiary, marginBottom: 12 }}>
+                {isTh
+                  ? 'ช่วงแนะนำ: 8.0–35.0 kWh/100km (หรือ 80–350 Wh/km)'
+                  : 'Valid range: 80–350 Wh/km (8.0–35.0 kWh/100km)'}
+              </Text>
+            )}
+
+            <View style={{ flexDirection: 'row', gap: 10 }}>
+              <TouchableOpacity
+                onPress={() => {
+                  setCustomConsumptionWhPerKm(null);
+                  setConsumptionModalVisible(false);
+                }}
+                style={{
+                  flex: 1,
+                  paddingVertical: 11,
+                  borderRadius: radius.md,
+                  alignItems: 'center',
+                  backgroundColor: t.surfaceRaised,
+                  borderWidth: 1,
+                  borderColor: t.borderSubtle,
+                }}
+              >
+                <Text style={{ fontSize: 13.5, fontWeight: '700', color: t.textPrimary }}>
+                  {isTh ? 'Auto (มาตรฐาน)' : 'Auto (Default)'}
+                </Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                onPress={applyCustomConsumption}
+                style={{
+                  flex: 1,
+                  paddingVertical: 11,
+                  borderRadius: radius.md,
+                  alignItems: 'center',
+                  backgroundColor: t.brand,
+                }}
+              >
+                <Text style={{ fontSize: 13.5, fontWeight: '700', color: '#FFFFFF' }}>
+                  {isTh ? 'ใช้ค่านี้' : 'Apply'}
+                </Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
     </View>
   );
 };

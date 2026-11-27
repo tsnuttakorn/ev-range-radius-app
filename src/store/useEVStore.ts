@@ -76,6 +76,8 @@ interface EVStoreState {
   routeElevation: ElevationProfile | null;
   /** App UI language ('en' default, or 'th'). */
   language: AppLanguage;
+  /** Optional user-entered real-world consumption override in Wh/km (null = auto by mode/weather). */
+  customConsumptionWhPerKm: number | null;
 }
 
 interface EVStoreActions {
@@ -105,6 +107,7 @@ interface EVStoreActions {
   setWeatherSnapshot: (snapshot: WeatherSnapshot | null) => void;
   setRouteElevation: (elevation: ElevationProfile | null) => void;
   setLanguage: (language: AppLanguage) => void;
+  setCustomConsumptionWhPerKm: (whPerKm: number | null) => void;
 }
 
 export type EVStore = EVStoreState & EVStoreActions;
@@ -136,6 +139,7 @@ export const useEVStore = create<EVStore>()(
       weatherSnapshot: null,
       routeElevation: null,
       language: 'en',
+      customConsumptionWhPerKm: null,
 
       // --- Actions ---
       setActiveVehicle: (vehicle) =>
@@ -143,6 +147,7 @@ export const useEVStore = create<EVStore>()(
           const filtered = state.recentVehicleIds.filter((id) => id !== vehicle.id);
           return {
             activeVehicle: vehicle,
+            customConsumptionWhPerKm: null,
             recentVehicleIds: [vehicle.id, ...filtered].slice(0, MAX_RECENT_VEHICLES),
           };
         }),
@@ -209,6 +214,13 @@ export const useEVStore = create<EVStore>()(
       setWeatherSnapshot: (weatherSnapshot) => set({ weatherSnapshot }),
       setRouteElevation: (routeElevation) => set({ routeElevation }),
       setLanguage: (language) => set({ language }),
+      setCustomConsumptionWhPerKm: (whPerKm) =>
+        set({
+          customConsumptionWhPerKm:
+            whPerKm === null || !Number.isFinite(whPerKm)
+              ? null
+              : Math.max(80, Math.min(350, Math.round(whPerKm))),
+        }),
 
       // --- Computed Selector ---
       getCalculationResult: () => {
@@ -220,30 +232,49 @@ export const useEVStore = create<EVStore>()(
           isAirConActive,
           drivingMode,
           weatherSnapshot,
+          customConsumptionWhPerKm,
         } = get();
-        const raw = RangeCalculator.calculate({
-          vehicle: activeVehicle,
-          currentSoC,
-          targetReserveSoC,
-          airConActive: isAirConActive,
-          drivingMode,
-        });
-        const wf = weatherSnapshot?.rangeMultiplier ?? 1;
-        const result =
-          wf === 1
-            ? raw
-            : {
-                ...raw,
-                safeRangeKm: Math.round(raw.safeRangeKm * wf * 10) / 10,
-                maxRangeKm: Math.round(raw.maxRangeKm * wf * 10) / 10,
-                maxBufferRangeKm: Math.round(raw.maxBufferRangeKm * wf * 10) / 10,
-                consumptionWhPerKm:
-                  raw.consumptionWhPerKm > 0 ? Math.round(raw.consumptionWhPerKm / wf) : 0,
-              };
+        const usableKWh = RangeCalculator.getUsableCapacityKWh(activeVehicle);
+
+        let result;
+        if (customConsumptionWhPerKm !== null && customConsumptionWhPerKm > 0) {
+          const usablePct = Math.max(0, currentSoC - targetReserveSoC) / 100;
+          const totalPct = Math.max(0, currentSoC) / 100;
+          const usableEnergyKWh = usableKWh * usablePct;
+          const totalEnergyKWh = usableKWh * totalPct;
+          result = {
+            safeRangeKm: Math.round(((usableEnergyKWh * 1000) / customConsumptionWhPerKm) * 10) / 10,
+            maxRangeKm: Math.round(((usableKWh * 1000) / customConsumptionWhPerKm) * 10) / 10,
+            maxBufferRangeKm: Math.round(((totalEnergyKWh * 1000) / customConsumptionWhPerKm) * 10) / 10,
+            usableBatteryKWh: Math.round(usableEnergyKWh * 100) / 100,
+            estimatedEfficiencyKWhPerKm: Math.round((1000 / customConsumptionWhPerKm) * 100) / 100,
+            consumptionWhPerKm: Math.round(customConsumptionWhPerKm),
+            hvacImpactKm: 0,
+          };
+        } else {
+          const raw = RangeCalculator.calculate({
+            vehicle: activeVehicle,
+            currentSoC,
+            targetReserveSoC,
+            airConActive: isAirConActive,
+            drivingMode,
+          });
+          const wf = weatherSnapshot?.rangeMultiplier ?? 1;
+          result =
+            wf === 1
+              ? raw
+              : {
+                  ...raw,
+                  safeRangeKm: Math.round(raw.safeRangeKm * wf * 10) / 10,
+                  maxRangeKm: Math.round(raw.maxRangeKm * wf * 10) / 10,
+                  maxBufferRangeKm: Math.round(raw.maxBufferRangeKm * wf * 10) / 10,
+                  consumptionWhPerKm:
+                    raw.consumptionWhPerKm > 0 ? Math.round(raw.consumptionWhPerKm / wf) : 0,
+                };
+        }
 
         const avgSpeedKmH = RangeCalculator.getAvgSpeedKmH(drivingMode);
         const estimatedDriveTimeMinutes = (result.safeRangeKm / avgSpeedKmH) * 60;
-        const usableKWh = RangeCalculator.getUsableCapacityKWh(activeVehicle);
         const estimatedChargeTimeMinutes = TripPlannerService.estimateChargeTimeMinutes(
           usableKWh,
           activeVehicle.maxDcChargeKW,

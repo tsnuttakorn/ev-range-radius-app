@@ -59,7 +59,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <Text style={[styles.title, { color: t.textPrimary }]}>
                 {isTh ? 'ตั้งค่าแอป' : 'Settings'}
               </Text>
-              <Text style={[styles.sub, { color: t.textTertiary }]}>Kapy v1.0.0-beta.2</Text>
+              <Text style={[styles.sub, { color: t.textTertiary }]}>Kapy v1.0.0-beta.3</Text>
             </View>
           </View>
           <TouchableOpacity

@@ -76,7 +76,7 @@ export const ReportBugModal: React.FC<ReportBugModalProps> = ({ visible, onClose
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          version: 'v1.0.0-beta.2',
+          version: 'v1.0.0-beta.3',
           category: catLabel,
           platform: platformTag,
           evModel: `${activeVehicle.brand} ${activeVehicle.modelName} (${activeVehicle.batteryCapacityKWh} kWh)`,
@@ -117,7 +117,7 @@ export const ReportBugModal: React.FC<ReportBugModalProps> = ({ visible, onClose
             </View>
             <View>
               <Text style={[styles.title, { color: t.textPrimary }]}>{str.title}</Text>
-              <Text style={[styles.sub, { color: t.textTertiary }]}>Kapy v1.0.0-beta.2</Text>
+              <Text style={[styles.sub, { color: t.textTertiary }]}>Kapy v1.0.0-beta.3</Text>
             </View>
           </View>
           <TouchableOpacity onPress={onClose} style={[styles.closeBtn, { backgroundColor: t.surfaceRaised }]}>
