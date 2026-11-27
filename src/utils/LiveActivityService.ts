@@ -1,4 +1,4 @@
-import { Platform } from 'react-native';
+import { NativeModules, PermissionsAndroid, Platform } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { requireOptionalNativeModule } from 'expo';
 import * as ExpoLiveActivity from 'expo-live-activity';
@@ -33,6 +33,34 @@ const MODE_LABELS: Record<DrivingMode, string> = {
 let activeActivityId: string | null = null;
 let lastSignature: string | null = null;
 let stateListenerAttached = false;
+let androidPermissionChecked = false;
+let androidPermissionGranted = false;
+
+interface KilowLiveNotificationNative {
+  showOrUpdate: (title: string, subtitle: string, progressPercent: number, accentHex?: string) => void;
+  dismiss: () => void;
+}
+
+function getAndroidLiveNotificationModule(): KilowLiveNotificationNative | null {
+  if (Platform.OS !== 'android') return null;
+  const mod = NativeModules.KilowLiveNotification as KilowLiveNotificationNative | undefined;
+  return mod && typeof mod.showOrUpdate === 'function' ? mod : null;
+}
+
+async function ensureAndroidNotificationPermission(): Promise<boolean> {
+  if (Platform.OS !== 'android') return false;
+  if (typeof Platform.Version === 'number' && Platform.Version < 33) return true;
+  if (androidPermissionChecked) return androidPermissionGranted;
+  androidPermissionChecked = true;
+  try {
+    const result = await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS);
+    androidPermissionGranted = result === PermissionsAndroid.RESULTS.GRANTED;
+    return androidPermissionGranted;
+  } catch {
+    androidPermissionGranted = false;
+    return false;
+  }
+}
 
 /**
  * Formats travel time compactly for Dynamic Island & Live Activity pills (e.g. "2h 53m", "45m").
@@ -179,6 +207,25 @@ export function buildNativeLiveActivityConfig(payload: EVLiveActivityPayload): E
  * so the caller can seamlessly display the custom in-app Dynamic Island fallback.
  */
 export async function syncNativeLiveActivity(payload: EVLiveActivityPayload): Promise<boolean> {
+  if (Platform.OS === 'android') {
+    const androidMod = getAndroidLiveNotificationModule();
+    if (!androidMod) return false;
+    const granted = await ensureAndroidNotificationPermission();
+    if (!granted) return false;
+    try {
+      const state = buildNativeLiveActivityState(payload);
+      const progressPct = Math.round((state.progressBar?.progress ?? payload.currentSoC / 100) * 100);
+      const signature = `${state.title}|${state.subtitle ?? ''}|${progressPct}`;
+      if (signature === lastSignature) return true;
+      androidMod.showOrUpdate(state.title, state.subtitle ?? '', progressPct, payload.vehicleColor ?? '#0042CC');
+      lastSignature = signature;
+      return true;
+    } catch (error) {
+      console.warn('[LiveActivityService] Android live notification failed:', error);
+      return false;
+    }
+  }
+
   if (!isNativeLiveActivityAvailable()) {
     return false;
   }
@@ -230,6 +277,17 @@ export async function syncNativeLiveActivity(payload: EVLiveActivityPayload): Pr
  * including activities left over from a prior force-quit or crash whose ID is no longer in JS memory.
  */
 export async function endNativeLiveActivity(): Promise<void> {
+  if (Platform.OS === 'android') {
+    try {
+      getAndroidLiveNotificationModule()?.dismiss();
+    } catch {
+      // Ignore cleanup errors
+    }
+    activeActivityId = null;
+    lastSignature = null;
+    return;
+  }
+
   if (!isNativeLiveActivityAvailable()) {
     activeActivityId = null;
     lastSignature = null;

@@ -432,13 +432,17 @@ export async function getRealStations(
   }
 }
 
-const OVERPASS_ENDPOINT = 'https://overpass-api.de/api/interpreter';
-// Keep Overpass radius compact so public overpass-api.de responds reliably without timing out
-const OVERPASS_MAX_RADIUS_KM = 120;
+const OVERPASS_ENDPOINTS = [
+  'https://overpass-api.de/api/interpreter',
+  'https://overpass.kumi.systems/api/interpreter',
+];
+// Keep Overpass radius compact so public Overpass instances respond reliably without timing out
+const OVERPASS_MAX_RADIUS_KM = 60;
+const OVERPASS_TIMEOUT_MS = 10000;
 
 /**
  * Fetches EV charging points tagged in OpenStreetMap via the keyless Overpass API.
- * Uses `nwr` shorthand and a bounded radius so queries complete reliably on mobile networks.
+ * Uses `nwr` shorthand, a bounded radius, and a mirror fallback so queries complete reliably on mobile networks.
  */
 export async function getOverpassStations(
   center: MapCoordinates,
@@ -448,26 +452,40 @@ export async function getOverpassStations(
   const radiusMeters = Math.round(radiusKm * 1000);
   const around = `around:${radiusMeters},${center.latitude},${center.longitude}`;
   const query =
-    `[out:json][timeout:12];` +
+    `[out:json][timeout:10];` +
     `(nwr["amenity"="charging_station"](${around});` +
     `nwr["amenity"="fuel"]["fuel:electricity"="yes"](${around}););` +
     `out center;`;
 
-  try {
-    const response = await fetchWithTimeout(
-      `${OVERPASS_ENDPOINT}?data=${encodeURIComponent(query)}`,
-      {
-        headers: {
-          'User-Agent': 'EVRangeRadiusApp/2.0.0 (https://github.com/tsnuttakorn/ev-range-radius-app)',
+  let elements: any[] = [];
+  let fetched = false;
+
+  for (const endpoint of OVERPASS_ENDPOINTS) {
+    try {
+      const response = await fetchWithTimeout(
+        `${endpoint}?data=${encodeURIComponent(query)}`,
+        {
+          headers: {
+            'User-Agent': 'KilowEVApp/1.0.0 (https://github.com/tsnuttakorn/ev-range-radius-app)',
+          },
         },
-      },
-      7000
-    );
-    if (!response.ok) {
-      throw new Error(`Overpass HTTP error: ${response.status}`);
+        OVERPASS_TIMEOUT_MS
+      );
+      if (!response.ok) {
+        throw new Error(`Overpass HTTP error: ${response.status}`);
+      }
+      const data = await response.json();
+      elements = Array.isArray(data.elements) ? data.elements : [];
+      fetched = true;
+      break;
+    } catch (error) {
+      console.warn(`[Overpass] Endpoint ${endpoint} failed:`, error);
     }
-    const data = await response.json();
-    const elements: any[] = Array.isArray(data.elements) ? data.elements : [];
+  }
+
+  if (!fetched) return [];
+
+  try {
 
     return elements
       .map((el, index): ChargingStation | null => {

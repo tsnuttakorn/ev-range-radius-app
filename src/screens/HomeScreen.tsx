@@ -10,12 +10,14 @@ import {
   TouchableOpacity,
   Text,
   Modal,
+  Platform,
   useWindowDimensions,
   ActivityIndicator,
 } from 'react-native';
 import { FontAwesome, MaterialCommunityIcons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { EVMapAdapter, IMapRef } from '../components/EVMapAdapter';
+import { DynamicIslandPill } from '../components/DynamicIslandPill';
 import { RangeControlPanel } from '../components/RangeControlPanel';
 import { LocationSearchField } from '../components/LocationSearchField';
 import { ActiveTripSummaryCard, TripItinerary } from '../components/TripItinerary';
@@ -801,6 +803,30 @@ export const HomeScreen: React.FC = () => {
             pointerEvents="box-none"
             style={[styles.headerContainer, { paddingTop: topClearance }]}
           >
+            {Platform.OS === 'android' && (
+              <View pointerEvents="box-none" style={{ alignItems: 'center', marginBottom: 8 }}>
+                <DynamicIslandPill
+                  vehicleName={activeVehicle.modelName}
+                  currentSoC={currentSoC}
+                  targetReserveSoC={targetReserveSoC}
+                  safeRangeKm={safeRangeKm}
+                  maxBufferRangeKm={maxBufferRangeKm}
+                  usableBatteryKWh={activeVehicle.batteryCapacityKWh}
+                  consumptionWhPerKm={consumptionWhPerKm}
+                  drivingMode={drivingMode}
+                  boundarySource={rangeBoundarySource}
+                  isPlanningTrip={Boolean(confirmedTripPlan)}
+                  isLoadingStations={Boolean(destination && !tripPlan)}
+                  tripPlan={confirmedTripPlan}
+                  estimatedDriveTimeMinutes={estimatedDriveTimeMinutes}
+                  isAppActive={isAppActive}
+                  nativeLiveActivityActive={Boolean(confirmedTripPlan)}
+                  vehicleColor={vehicleColor}
+                  onOpenVehiclePicker={() => setVehicleModalVisible(true)}
+                  onNavigateTrip={confirmedTripPlan?.reachable ? handleNavigateActiveTrip : undefined}
+                />
+              </View>
+            )}
             {renderHeaderActions()}
             {renderTripCard()}
           </View>

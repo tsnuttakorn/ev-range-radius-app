@@ -8,7 +8,7 @@ import { useShallow } from 'zustand/react/shallow';
 import { MapCoordinates } from '../types/ev';
 import { RangeCalculator } from '../utils/RangeCalculator';
 import { generateMockStations, ChargingStation, getDistanceKm, haversineDistanceKm, withinRadiusOf } from '../utils/StationGenerator';
-import { getAllRealStations, getAppleMapsStations, getRealStations, getGooglePlacesStations, getCorridorStations, mergeStationSources } from '../utils/StationService';
+import { getAllRealStations, getAppleMapsStations, getRealStations, getGooglePlacesStations, getOverpassStations, getCorridorStations, mergeStationSources } from '../utils/StationService';
 import { matchStationProvider } from '../constants/chargingProviders';
 import {
   selectVisibleMapStations,
@@ -743,6 +743,10 @@ export const EVMapAdapter = forwardRef<IMapRef, IMapProviderProps>(({
           ]);
           let hopDiscovered = mergeStationSources(appleHop, ocmHop, appleHop.length + ocmHop.length);
           hopDiscovered = mergeStationSources(hopDiscovered, googleHop, hopDiscovered.length + googleHop.length);
+          if (hopDiscovered.length < 2) {
+            const osmHop = await getOverpassStations(searchCenter, Math.min(radiusKm, 45));
+            hopDiscovered = mergeStationSources(hopDiscovered, osmHop, hopDiscovered.length + osmHop.length);
+          }
           if (hopDiscovered.length > 0) {
             newGoogleStations.push(...hopDiscovered);
             sessionStations = mergeStationSources(
