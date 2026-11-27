@@ -125,7 +125,7 @@ export const AnimatedLaunchScreen: React.FC = () => {
           },
         ]}
       >
-        <Text style={[styles.title, { color: t.textPrimary }]}>Kilow</Text>
+        <Text style={[styles.title, { color: t.textPrimary }]}>Kapy</Text>
         <Text style={[styles.subtitle, { color: t.textTertiary }]}>
           INTELLIGENT ROUTE &amp; CHARGING
         </Text>

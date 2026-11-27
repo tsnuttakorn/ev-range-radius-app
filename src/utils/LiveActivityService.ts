@@ -312,7 +312,7 @@ export async function endNativeLiveActivity(): Promise<void> {
       const targetId = activeActivityId ?? persistedId;
       if (targetId) {
         ExpoLiveActivity.stopActivity(targetId, {
-          title: 'Kilow',
+          title: 'Kapy',
           subtitle: 'Session ended',
         });
       }

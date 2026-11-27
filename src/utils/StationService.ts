@@ -467,7 +467,7 @@ export async function getOverpassStations(
         {
           headers: {
             Accept: 'application/json',
-            'User-Agent': 'KilowEVApp/1.0.0 (https://github.com/tsnuttakorn/ev-range-radius-app)',
+            'User-Agent': 'KapyEVApp/1.0.0 (https://github.com/tsnuttakorn/ev-range-radius-app)',
           },
         },
         OVERPASS_TIMEOUT_MS

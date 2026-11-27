@@ -130,7 +130,7 @@ export const OnboardingGuideModal: React.FC = () => {
         <View style={styles.topRow}>
           <View style={[styles.brandChip, { backgroundColor: t.surfaceSunken }]}>
             <FontAwesome name="bolt" size={12} color="#FF8ABF" />
-            <Text style={[styles.brandChipText, { color: t.textPrimary }]}>Kilow</Text>
+            <Text style={[styles.brandChipText, { color: t.textPrimary }]}>Kapy</Text>
           </View>
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
             <View style={[styles.langPill, { backgroundColor: t.surfaceSunken }]}>

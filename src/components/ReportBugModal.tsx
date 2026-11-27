@@ -51,7 +51,7 @@ export const ReportBugModal: React.FC<ReportBugModalProps> = ({ visible, onClose
       ? `${weatherSnapshot.temperatureC}°C (${weatherSnapshot.conditionLabel}, x${weatherSnapshot.rangeMultiplier})`
       : 'Standard';
     return [
-      `Kilow v1.0.0-beta.2 Feedback (${catLabel})`,
+      `Kapy v1.0.0-beta.2 Feedback (${catLabel})`,
       `Platform: ${Platform.OS} ${Platform.Version}`,
       `Vehicle: ${activeVehicle.brand} ${activeVehicle.modelName} (${activeVehicle.batteryCapacityKWh} kWh)`,
       `Telemetry: SoC ${currentSoC}% · Mode ${drivingMode} · Weather ${weatherText}`,
@@ -68,7 +68,7 @@ export const ReportBugModal: React.FC<ReportBugModalProps> = ({ visible, onClose
     }
     try {
       await Share.share({
-        title: 'Kilow Beta Feedback',
+        title: 'Kapy Beta Feedback',
         message: buildReportBody(),
       });
       setDetails('');
@@ -84,7 +84,7 @@ export const ReportBugModal: React.FC<ReportBugModalProps> = ({ visible, onClose
       return;
     }
     const catLabel = CATEGORIES.find((c) => c.id === category)?.label ?? category;
-    const url = `mailto:?subject=${encodeURIComponent(`[Kilow Beta] ${catLabel}`)}&body=${encodeURIComponent(
+    const url = `mailto:?subject=${encodeURIComponent(`[Kapy Beta] ${catLabel}`)}&body=${encodeURIComponent(
       buildReportBody()
     )}`;
     try {
@@ -106,7 +106,7 @@ export const ReportBugModal: React.FC<ReportBugModalProps> = ({ visible, onClose
             </View>
             <View>
               <Text style={[styles.title, { color: t.textPrimary }]}>{str.title}</Text>
-              <Text style={[styles.sub, { color: t.textTertiary }]}>Kilow v1.0.0-beta.2</Text>
+              <Text style={[styles.sub, { color: t.textTertiary }]}>Kapy v1.0.0-beta.2</Text>
             </View>
           </View>
           <TouchableOpacity onPress={onClose} style={[styles.closeBtn, { backgroundColor: t.surfaceRaised }]}>

@@ -16,8 +16,8 @@ class KilowLiveNotificationModule(reactContext: ReactApplicationContext) :
   ReactContextBaseJavaModule(reactContext) {
 
   companion object {
-    private const val CHANNEL_ID = "kilow_live_trip"
-    private const val CHANNEL_NAME = "Kilow Live Trip & Range"
+    private const val CHANNEL_ID = "kapy_live_trip"
+    private const val CHANNEL_NAME = "Kapy Live Trip & Range"
     private const val NOTIFICATION_ID = 4201
   }
 

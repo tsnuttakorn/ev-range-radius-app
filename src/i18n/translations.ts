@@ -26,7 +26,7 @@ export const appTranslations = {
     },
     location: {
       deniedTitle: 'Location Access Needed',
-      welcomeTitle: 'Welcome to Kilow',
+      welcomeTitle: 'Welcome to Kapy',
       deniedBody:
         'Location access is currently off. Please enable it in Settings so we can calculate real road-network range and find chargers along your route.',
       welcomeBody:
@@ -102,7 +102,7 @@ export const appTranslations = {
     },
     location: {
       deniedTitle: 'ต้องเปิดสิทธิ์เข้าถึงตำแหน่ง',
-      welcomeTitle: 'ยินดีต้อนรับสู่ Kilow',
+      welcomeTitle: 'ยินดีต้อนรับสู่ Kapy',
       deniedBody:
         'ตอนนี้สิทธิ์ตำแหน่งถูกปิดอยู่ กรุณาเปิดใน Settings เพื่อคำนวณรัศมีบนถนนจริงและค้นหาสถานีชาร์จตามเส้นทาง',
       welcomeBody:
