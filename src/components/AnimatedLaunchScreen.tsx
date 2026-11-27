@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Animated, Easing, StyleSheet, Text, View } from 'react-native';
 import { getTheme } from '../theme/tokens';
 import { useResolvedThemeMode } from '../theme/useResolvedThemeMode';
+import { KapyMascotView } from './KapyMascotView';
 
 /**
  * Serene, airline-inspired animated launch overlay that seamlessly takes over from the native
@@ -125,6 +126,9 @@ export const AnimatedLaunchScreen: React.FC = () => {
           },
         ]}
       >
+        <View style={{ marginBottom: 8 }}>
+          <KapyMascotView size={54} />
+        </View>
         <Text style={[styles.title, { color: t.textPrimary }]}>Kapy</Text>
         <Text style={[styles.subtitle, { color: t.textTertiary }]}>
           INTELLIGENT ROUTE &amp; CHARGING

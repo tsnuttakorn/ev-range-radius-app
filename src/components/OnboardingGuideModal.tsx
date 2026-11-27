@@ -14,6 +14,7 @@ import { getTheme, radius } from '../theme/tokens';
 import { useResolvedThemeMode } from '../theme/useResolvedThemeMode';
 import { useEVStore } from '../store/useEVStore';
 import { appTranslations } from '../i18n/translations';
+import { KapyMascotView } from './KapyMascotView';
 
 interface GuideStep {
   icon: React.ComponentProps<typeof FontAwesome>['name'];
@@ -192,6 +193,9 @@ export const OnboardingGuideModal: React.FC = () => {
             </View>
             <View style={[styles.pinkBadge, { backgroundColor: '#FF8ABF' }]}>
               <FontAwesome name={step.badgeIcon} size={16} color="#000000" />
+            </View>
+            <View style={{ position: 'absolute', bottom: -8, left: -12 }}>
+              <KapyMascotView size={50} />
             </View>
           </Animated.View>
 

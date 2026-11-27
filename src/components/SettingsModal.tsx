@@ -12,6 +12,7 @@ import { FontAwesome } from '@expo/vector-icons';
 import { getTheme, radius, spacing } from '../theme/tokens';
 import { useResolvedThemeMode } from '../theme/useResolvedThemeMode';
 import { useEVStore } from '../store/useEVStore';
+import { KapyMascotView } from './KapyMascotView';
 
 interface SettingsModalProps {
   visible: boolean;
@@ -167,6 +168,32 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </View>
             <FontAwesome name="chevron-right" size={12} color={t.textTertiary} />
           </TouchableOpacity>
+
+          <View
+            style={[
+              styles.card,
+              {
+                backgroundColor: t.surfaceRaised,
+                borderColor: t.borderSubtle,
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 12,
+                marginTop: 8,
+              },
+            ]}
+          >
+            <KapyMascotView size={48} />
+            <View style={{ flex: 1 }}>
+              <Text style={[styles.actionTitle, { color: t.textPrimary }]}>
+                Kapy EV Companion
+              </Text>
+              <Text style={[styles.actionSub, { color: t.textTertiary }]}>
+                {isTh
+                  ? 'ชิลๆ ทุกเส้นทาง ไม่ต้องลุ้นแบตหมดกลางทาง'
+                  : 'Chill range & charging companion for every trip'}
+              </Text>
+            </View>
+          </View>
         </ScrollView>
       </SafeAreaView>
     </Modal>
